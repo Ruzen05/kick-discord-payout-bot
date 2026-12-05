@@ -3,13 +3,16 @@
 .env.*
 !.env.example
 
-# Dependencies
-node_modules/
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
 
-# Logs & runtime caches
+# Logs & OS files
 logs/
 *.log
-*.traineddata
-coverage/
 .DS_Store
 Thumbs.db

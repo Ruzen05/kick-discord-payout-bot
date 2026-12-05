@@ -1,21 +1,25 @@
-FROM node:22-slim
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PORT=8080
 
 WORKDIR /app
 
-# Install production dependencies only
-COPY package*.json ./
-RUN npm ci --omit=dev && npm cache clean --force
+# Install Tesseract OCR binary for pytesseract
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends tesseract-ocr && \
+    rm -rf /var/lib/apt/lists/*
 
-# Copy application source
-COPY src ./src
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 
-ENV NODE_ENV=production
-ENV PORT=8080
+COPY kick_tracker.py main.py ./
+COPY bot ./bot
 
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD node -e "fetch('http://localhost:' + (process.env.PORT || 8080) + '/health').then(r => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1))"
+  CMD python -c "import os, urllib.request; r = urllib.request.urlopen(f'http://127.0.0.1:{os.getenv(\"PORT\", \"8080\")}/health'); exit(0 if r.status == 200 else 1)"
 
-# Cap V8 heap to stay safely under Render free-tier 512MB RAM alongside Tesseract WASM
-CMD ["node", "--max-old-space-size=384", "src/index.js"]
+CMD ["python", "main.py"]

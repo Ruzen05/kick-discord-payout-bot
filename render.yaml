@@ -7,23 +7,25 @@ services:
     healthCheckPath: /health
     autoDeploy: true
     envVars:
-      - key: NODE_ENV
-        value: production
       - key: PORT
         value: "8080"
       - key: COMMAND_PREFIX
         value: "!"
-      - key: FLUSH_INTERVAL_MS
-        value: "30000"
+      - key: FLUSH_INTERVAL_SECONDS
+        value: "30"
       - key: MIN_MESSAGES
         value: "100"
       - key: MIN_SPREAD_MINUTES
         value: "45"
       - key: DUPLICATE_DHASH_THRESHOLD
         value: "6"
-      - key: OCR_CONCURRENCY
-        value: "1"
+      - key: BURST_WINDOW_SECONDS
+        value: "60"
+      - key: BURST_MAX_MESSAGES
+        value: "25"
       - key: DISCORD_TOKEN
+        sync: false
+      - key: KICK_CHANNEL_SLUG
         sync: false
       - key: MONGO_URI
         sync: false
