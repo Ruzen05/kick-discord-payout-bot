@@ -1,10 +1,15 @@
+import contextlib
 import io
+import os
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import aiohttp
+import asyncpg
 from PIL import Image
+from pymongo import UpdateOne
 from pymongo.errors import DuplicateKeyError
 
 from bot.anti_alt import (
@@ -15,7 +20,8 @@ from bot.anti_alt import (
     remove_payway,
     save_payway,
 )
-from bot.config import BotConfig
+from bot.config import BotConfig, load_config
+from bot.db import PostgresDatabase, create_database
 from bot.health_server import HealthServer
 from bot.image_utils import (
     compute_image_hashes,
@@ -434,6 +440,94 @@ class BrokerAllianceBotTests(unittest.IsolatedAsyncioTestCase):
 
     async def _async_append(self, target, val):
         target.append(val)
+
+    def test_optional_channel_ids_and_warning_in_load_config(self):
+        env_vars = {
+            "DISCORD_TOKEN": "tok_123",
+            "DATABASE_URL": "postgresql://user:pass@aws-0-us-east-1.pooler.supabase.com:5432/postgres",
+            "KICK_CHANNEL_SLUG": "testslug",
+        }
+        buf = io.StringIO()
+        with patch.dict(os.environ, env_vars, clear=True):
+            with patch("bot.config.load_dotenv"):
+                with contextlib.redirect_stdout(buf):
+                    cfg = load_config(validate=True)
+
+        self.assertIsNone(cfg.payout_log_channel_id)
+        self.assertIsNone(cfg.proof_channel_id)
+        self.assertIsNone(cfg.ticket_category_id)
+        self.assertIn("PAYOUT_LOG_CHANNEL_ID is not set", buf.getvalue())
+
+    async def test_postgres_database_factory_and_sql_generation(self):
+        pg = create_database(
+            "postgresql://postgres.ref:secret@aws-0-ap-south-1.pooler.supabase.com:5432/postgres"
+        )
+        self.assertIsInstance(pg, PostgresDatabase)
+
+        executed = []
+
+        class FakeConn:
+            async def execute(self, sql, *params):
+                executed.append((sql, params))
+                return "UPDATE 1"
+
+            async def fetchrow(self, sql, *params):
+                executed.append((sql, params))
+                return {
+                    "discord_user_id": "u1",
+                    "discord_tag": "u1#1",
+                    "kick_username": "Fan1",
+                    "kick_username_lower": "fan1",
+                    "usdt_polygon": "0x1111111111111111111111111111111111111111",
+                    "c_wallet": "cw_1",
+                    "alt_suspect": False,
+                    "ineligible": False,
+                    "flagged_with_ids": "[]",
+                }
+
+            @contextlib.asynccontextmanager
+            async def transaction(self):
+                yield
+
+        class FakePool:
+            @contextlib.asynccontextmanager
+            async def acquire(self):
+                yield FakeConn()
+
+        pg.pool = FakePool()
+        pg._init_collections()
+
+        doc = await pg.users.find_one({"discordUserId": "u1"})
+        self.assertEqual(doc["payways"]["USDT_POLYGON"], "0x1111111111111111111111111111111111111111")
+        self.assertEqual(doc["payways"]["C_WALLET"], "cw_1")
+
+        await pg.users.bulk_write(
+            [
+                UpdateOne(
+                    {"discordUserId": "u1"},
+                    {"$set": {"messageCount": 12}, "$setOnInsert": {"discordUserId": "u1"}},
+                    upsert=True,
+                )
+            ]
+        )
+        self.assertTrue(any("ON CONFLICT (discord_user_id) DO UPDATE" in sql for sql, _ in executed))
+
+        # UniqueViolationError maps to DuplicateKeyError
+        class ConflictConn(FakeConn):
+            async def execute(self, sql, *params):
+                raise asyncpg.UniqueViolationError("duplicate key")
+
+        class ConflictPool:
+            @contextlib.asynccontextmanager
+            async def acquire(self):
+                yield ConflictConn()
+
+        pg.pool = ConflictPool()
+        pg._init_collections()
+        with self.assertRaises(DuplicateKeyError):
+            await pg.screenshot_proofs.insert_one(
+                {"sha256": "abc", "dhash": "0" * 16, "ahash": "0" * 16, "discordUserId": "u1", "sessionId": "s1"}
+            )
 
 
 if __name__ == "__main__":

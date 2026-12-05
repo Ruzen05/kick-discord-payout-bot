@@ -5,7 +5,7 @@ import discord
 class PayoutLogService:
     """Sends structured embeds to PAYOUT_LOG_CHANNEL_ID for alt-suspects, flags, and payouts."""
 
-    def __init__(self, bot: discord.Client, payout_log_channel_id: int):
+    def __init__(self, bot: discord.Client, payout_log_channel_id: Optional[int]):
         self.bot = bot
         self.payout_log_channel_id = payout_log_channel_id
         self._cached_channel: Optional[discord.abc.Messageable] = None
@@ -32,6 +32,10 @@ class PayoutLogService:
     async def alert_anti_alt_conflict(self, payload: Dict[str, Any]) -> None:
         channel = await self._get_channel()
         if not channel:
+            print(
+                f"[PayoutLog] Alt-Suspect Conflict: {payload['field_label']} "
+                f"{payload['value_display']} ({payload['offender_id']} vs {payload['owner_id']})"
+            )
             return
         embed = discord.Embed(
             title="Alt-Suspect Conflict Flagged",
@@ -70,6 +74,10 @@ class PayoutLogService:
     ) -> None:
         channel = await self._get_channel()
         if not channel:
+            print(
+                f"[PayoutLog] Duplicate Screenshot: {submitter_id} reused image from "
+                f"{existing_proof.get('discordUserId')} ({match_type}, dist={distance})"
+            )
             return
         embed = discord.Embed(
             title="Duplicate / Reused Ticket Screenshot Flagged",
@@ -107,6 +115,9 @@ class PayoutLogService:
     ) -> None:
         channel = await self._get_channel()
         if not channel:
+            print(
+                f"[PayoutLog] Auto-Flag ({flag_type}): {discord_user_id} ({kick_username}) - {details}"
+            )
             return
         embed = discord.Embed(
             title=f"Ticket Auto-Flag: {flag_type}",
@@ -136,6 +147,10 @@ class PayoutLogService:
     async def log_eligible_payout(self, claim: Dict[str, Any], message_url: str) -> None:
         channel = await self._get_channel()
         if not channel:
+            print(
+                f"[PayoutLog] Verified Payout: {claim['discordUserId']} ({claim['kickUsername']}) "
+                f"USDT={claim.get('usdtPolygon')} C_WALLET={claim.get('cWallet')}"
+            )
             return
         embed = discord.Embed(
             title="Ticket Payout Verification Passed",

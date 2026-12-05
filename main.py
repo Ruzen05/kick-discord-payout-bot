@@ -11,7 +11,7 @@ from discord.ext import commands
 
 from bot.anti_alt import format_payways_summary, link_kick_username
 from bot.config import BotConfig, load_config
-from bot.db import Database
+from bot.db import create_database
 from bot.health_server import HealthServer
 from bot.image_utils import OcrService
 from bot.payout_log import PayoutLogService
@@ -84,7 +84,7 @@ def extract_discord_id(arg: Optional[str]) -> Optional[str]:
     return m.group(1) if m else None
 
 
-def is_staff_member(member: discord.abc.User, staff_role_id: int) -> bool:
+def is_staff_member(member: discord.abc.User, staff_role_id: Optional[int]) -> bool:
     if not isinstance(member, discord.Member):
         return False
     perms = member.guild_permissions
@@ -97,12 +97,12 @@ def is_staff_member(member: discord.abc.User, staff_role_id: int) -> bool:
 
 def is_ticket_channel(channel: discord.abc.GuildChannel, config: BotConfig) -> bool:
     name = (getattr(channel, "name", "") or "").lower()
-    category_id = getattr(channel, "category_id", None) or 0
-    if config.ticket_category_id and category_id == config.ticket_category_id:
+    category_id = getattr(channel, "category_id", None)
+    if config.ticket_category_id is not None and category_id == config.ticket_category_id:
         return True
     if name.startswith("ticket-"):
         return True
-    if config.proof_channel_id and channel.id == config.proof_channel_id:
+    if config.proof_channel_id is not None and channel.id == config.proof_channel_id:
         return True
     return False
 
@@ -200,7 +200,7 @@ class BrokerAllianceBot(commands.Bot):
             help_command=None,
         )
         self.cfg = config
-        self.db = Database(config.db_uri)
+        self.db = create_database(config.db_uri)
         self.session_service = SessionService(self.db)
         self.tracker = KickChatTracker(config.kick_channel_slug)
         self.telemetry_cache = TelemetryCache(
@@ -276,7 +276,10 @@ class BrokerAllianceBot(commands.Bot):
     def _is_tracked_discord_channel(self, message: discord.Message) -> bool:
         if not message.guild:
             return False
-        if message.channel.id == self.cfg.payout_log_channel_id:
+        if (
+            self.cfg.payout_log_channel_id is not None
+            and message.channel.id == self.cfg.payout_log_channel_id
+        ):
             return False
         if is_ticket_channel(message.channel, self.cfg):
             return False
