@@ -1,0 +1,37 @@
+services:
+  - type: web
+    name: kick-discord-payout-bot
+    runtime: docker
+    plan: free
+    region: oregon
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "8080"
+      - key: COMMAND_PREFIX
+        value: "!"
+      - key: FLUSH_INTERVAL_MS
+        value: "30000"
+      - key: MIN_MESSAGES
+        value: "100"
+      - key: MIN_SPREAD_MINUTES
+        value: "45"
+      - key: DUPLICATE_DHASH_THRESHOLD
+        value: "6"
+      - key: OCR_CONCURRENCY
+        value: "1"
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: MONGO_URI
+        sync: false
+      - key: PROOF_CHANNEL_ID
+        sync: false
+      - key: PAYOUT_LOG_CHANNEL_ID
+        sync: false
+      - key: TRACKED_CHANNEL_IDS
+        sync: false
+      - key: MOD_ROLE_ID
+        sync: false

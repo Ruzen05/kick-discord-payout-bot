@@ -1,0 +1,15 @@
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Dependencies
+node_modules/
+
+# Logs & runtime caches
+logs/
+*.log
+*.traineddata
+coverage/
+.DS_Store
+Thumbs.db
