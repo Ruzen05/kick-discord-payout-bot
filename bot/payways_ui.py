@@ -1,22 +1,15 @@
 from typing import Any, Awaitable, Callable, Dict, Optional
 import discord
 
-from bot.anti_alt import (
-    format_payways_summary,
-    normalize_bank,
-    normalize_crypto,
-    normalize_upi,
-    remove_payway,
-    save_payway,
-)
+from bot.anti_alt import format_payways_summary, remove_payway, save_payway
 
 
 def build_payways_embed(user_doc: Optional[dict], member_name: str) -> discord.Embed:
     embed = discord.Embed(
-        title="Broker Alliance — Saved Payment Methods",
+        title="Broker Alliance — Saved Payout Methods",
         description=(
-            "Manage your payout details privately below. Every UPI ID, Bank Account, and Crypto "
-            "address is globally locked 1-to-1 to prevent alt abuse."
+            "Manage your **USDT_POLYGON** and **C_WALLET** payout details privately below.\n"
+            "All addresses and wallet IDs are strictly locked 1-to-1 across Discord accounts."
         ),
         color=discord.Color.blurple(),
     )
@@ -28,98 +21,36 @@ def build_payways_embed(user_doc: Optional[dict], member_name: str) -> discord.E
     return embed
 
 
-class UpiModal(discord.ui.Modal, title="Add / Edit UPI ID"):
-    upi_input = discord.ui.TextInput(
-        label="UPI ID",
-        placeholder="example@okaxis",
-        min_length=4,
-        max_length=100,
-    )
-
-    def __init__(self, parent_view: "PaywaysManagerView"):
-        super().__init__()
-        self.parent_view = parent_view
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        parsed = normalize_upi(self.upi_input.value)
-        if not parsed:
-            await interaction.response.send_message(
-                "Invalid UPI ID format (must contain `@` and no spaces).", ephemeral=True
-            )
-            return
-
-        res = await save_payway(
-            discord_user_id=str(interaction.user.id),
-            discord_tag=str(interaction.user),
-            method_type="upi",
-            display_value=parsed["display"],
-            unique_lower=parsed["lower"],
-            users_col=self.parent_view.db.users,
-            telemetry_cache=self.parent_view.telemetry_cache,
-            alert_fn=self.parent_view.alert_fn,
-        )
-        await self.parent_view.handle_mutation_response(interaction, res)
-
-
-class BankModal(discord.ui.Modal, title="Add / Edit Bank Details"):
-    holder_input = discord.ui.TextInput(
-        label="Account Holder Name",
-        placeholder="Full legal name",
-        min_length=2,
-        max_length=80,
-    )
-    account_input = discord.ui.TextInput(
-        label="Account Number",
-        placeholder="Digits only",
-        min_length=6,
-        max_length=30,
-    )
-    ifsc_input = discord.ui.TextInput(
-        label="IFSC / Routing Code",
-        placeholder="HDFC0001234",
-        min_length=4,
-        max_length=20,
-    )
-
-    def __init__(self, parent_view: "PaywaysManagerView"):
-        super().__init__()
-        self.parent_view = parent_view
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        parsed = normalize_bank(
-            self.holder_input.value, self.account_input.value, self.ifsc_input.value
-        )
-        if not parsed:
-            await interaction.response.send_message(
-                "Invalid Bank details. Check holder name, account number, and IFSC.",
-                ephemeral=True,
-            )
-            return
-
-        res = await save_payway(
-            discord_user_id=str(interaction.user.id),
-            discord_tag=str(interaction.user),
-            method_type="bank",
-            display_value=parsed["display"],
-            unique_lower=parsed["lower"],
-            users_col=self.parent_view.db.users,
-            telemetry_cache=self.parent_view.telemetry_cache,
-            alert_fn=self.parent_view.alert_fn,
-        )
-        await self.parent_view.handle_mutation_response(interaction, res)
-
-
-class CryptoModal(discord.ui.Modal, title="Add / Edit Crypto Details"):
-    network_input = discord.ui.TextInput(
-        label="Network / Platform",
-        placeholder="TRC20 / BEP20 / Binance Pay",
-        min_length=2,
-        max_length=40,
-    )
+class UsdtPolygonModal(discord.ui.Modal, title="Add / Edit USDT (Polygon)"):
     address_input = discord.ui.TextInput(
-        label="Wallet Address or Pay ID",
-        placeholder="Paste wallet address or Pay ID",
-        min_length=6,
+        label="USDT Polygon EVM Address",
+        placeholder="0x1234567890abcdef1234567890abcdef12345678",
+        min_length=42,
+        max_length=42,
+    )
+
+    def __init__(self, parent_view: "PaywaysManagerView"):
+        super().__init__()
+        self.parent_view = parent_view
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        res = await save_payway(
+            discord_user_id=str(interaction.user.id),
+            discord_tag=str(interaction.user),
+            method_type="USDT_POLYGON",
+            raw_value=self.address_input.value,
+            users_col=self.parent_view.db.users,
+            telemetry_cache=self.parent_view.telemetry_cache,
+            alert_fn=self.parent_view.alert_fn,
+        )
+        await self.parent_view.handle_mutation_response(interaction, res)
+
+
+class CWalletModal(discord.ui.Modal, title="Add / Edit C Wallet"):
+    cwallet_input = discord.ui.TextInput(
+        label="C Wallet ID / Handle / Address",
+        placeholder="Enter your C Wallet ID or address",
+        min_length=2,
         max_length=120,
     )
 
@@ -128,20 +59,11 @@ class CryptoModal(discord.ui.Modal, title="Add / Edit Crypto Details"):
         self.parent_view = parent_view
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        parsed = normalize_crypto(self.network_input.value, self.address_input.value)
-        if not parsed:
-            await interaction.response.send_message(
-                "Invalid Crypto details. Ensure network and address/ID have no invalid spaces.",
-                ephemeral=True,
-            )
-            return
-
         res = await save_payway(
             discord_user_id=str(interaction.user.id),
             discord_tag=str(interaction.user),
-            method_type="crypto",
-            display_value=parsed["display"],
-            unique_lower=parsed["lower"],
+            method_type="C_WALLET",
+            raw_value=self.cwallet_input.value,
             users_col=self.parent_view.db.users,
             telemetry_cache=self.parent_view.telemetry_cache,
             alert_fn=self.parent_view.alert_fn,
@@ -168,7 +90,7 @@ class PaywaysManagerView(discord.ui.View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:
             await interaction.response.send_message(
-                "These payment controls belong to another user.", ephemeral=True
+                "These payout controls belong to another member.", ephemeral=True
             )
             return False
         return True
@@ -177,7 +99,7 @@ class PaywaysManagerView(discord.ui.View):
         self, interaction: discord.Interaction, res: Dict[str, Any]
     ) -> None:
         if not res.get("ok"):
-            await interaction.response.send_message(res["message"], ephemeral=self.ephemeral_mode)
+            await interaction.response.send_message(res["message"], ephemeral=True)
             return
 
         user_doc = await self.db.users.find_one({"discordUserId": str(self.owner_id)})
@@ -199,29 +121,21 @@ class PaywaysManagerView(discord.ui.View):
             content=f"Removed **{res['label']}**.", embed=embed, view=self
         )
 
-    @discord.ui.button(label="Add / Edit UPI", style=discord.ButtonStyle.primary, row=0)
-    async def btn_upi(self, interaction: discord.Interaction, _btn: discord.ui.Button):
-        await interaction.response.send_modal(UpiModal(self))
+    @discord.ui.button(label="Add / Edit USDT (Polygon)", style=discord.ButtonStyle.primary, row=0)
+    async def btn_usdt(self, interaction: discord.Interaction, _btn: discord.ui.Button):
+        await interaction.response.send_modal(UsdtPolygonModal(self))
 
-    @discord.ui.button(label="Add / Edit Bank", style=discord.ButtonStyle.primary, row=0)
-    async def btn_bank(self, interaction: discord.Interaction, _btn: discord.ui.Button):
-        await interaction.response.send_modal(BankModal(self))
+    @discord.ui.button(label="Add / Edit C Wallet", style=discord.ButtonStyle.primary, row=0)
+    async def btn_cwallet(self, interaction: discord.Interaction, _btn: discord.ui.Button):
+        await interaction.response.send_modal(CWalletModal(self))
 
-    @discord.ui.button(label="Add / Edit Crypto", style=discord.ButtonStyle.primary, row=0)
-    async def btn_crypto(self, interaction: discord.Interaction, _btn: discord.ui.Button):
-        await interaction.response.send_modal(CryptoModal(self))
+    @discord.ui.button(label="Remove USDT (Polygon)", style=discord.ButtonStyle.danger, row=1)
+    async def btn_rm_usdt(self, interaction: discord.Interaction, _btn: discord.ui.Button):
+        await self._remove_method(interaction, "USDT_POLYGON")
 
-    @discord.ui.button(label="Remove UPI", style=discord.ButtonStyle.danger, row=1)
-    async def btn_rm_upi(self, interaction: discord.Interaction, _btn: discord.ui.Button):
-        await self._remove_method(interaction, "upi")
-
-    @discord.ui.button(label="Remove Bank", style=discord.ButtonStyle.danger, row=1)
-    async def btn_rm_bank(self, interaction: discord.Interaction, _btn: discord.ui.Button):
-        await self._remove_method(interaction, "bank")
-
-    @discord.ui.button(label="Remove Crypto", style=discord.ButtonStyle.danger, row=1)
-    async def btn_rm_crypto(self, interaction: discord.Interaction, _btn: discord.ui.Button):
-        await self._remove_method(interaction, "crypto")
+    @discord.ui.button(label="Remove C Wallet", style=discord.ButtonStyle.danger, row=1)
+    async def btn_rm_cwallet(self, interaction: discord.Interaction, _btn: discord.ui.Button):
+        await self._remove_method(interaction, "C_WALLET")
 
 
 class PaywaysLauncherView(discord.ui.View):
@@ -235,12 +149,12 @@ class PaywaysLauncherView(discord.ui.View):
         self.alert_fn = alert_fn
 
     @discord.ui.button(
-        label="Open My Payment Methods (Private)", style=discord.ButtonStyle.success
+        label="Open My Payout Methods (Private)", style=discord.ButtonStyle.success
     )
     async def open_private(self, interaction: discord.Interaction, _btn: discord.ui.Button):
         if interaction.user.id != self.owner_id:
             await interaction.response.send_message(
-                "Run `,payways` to open your own private payment menu.", ephemeral=True
+                "Run `,payways` to open your own private payout menu.", ephemeral=True
             )
             return
         user_doc = await self.db.users.find_one({"discordUserId": str(self.owner_id)})

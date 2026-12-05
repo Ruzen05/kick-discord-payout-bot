@@ -1,5 +1,4 @@
 import io
-import json
 import time
 import unittest
 from types import SimpleNamespace
@@ -11,9 +10,8 @@ from pymongo.errors import DuplicateKeyError
 from bot.anti_alt import (
     format_payways_summary,
     link_kick_username,
-    normalize_bank,
-    normalize_crypto,
-    normalize_upi,
+    normalize_c_wallet,
+    normalize_usdt_polygon,
     remove_payway,
     save_payway,
 )
@@ -21,9 +19,7 @@ from bot.config import BotConfig
 from bot.health_server import HealthServer
 from bot.image_utils import (
     compute_image_hashes,
-    find_duplicate_proof,
     hamming_distance_hex,
-    verify_ocr_requirements,
 )
 from bot.proof_verifier import (
     build_verification_summary_embed,
@@ -177,7 +173,7 @@ class FakeDB:
     def __init__(self):
         self.connected = True
         self.users = FakeCollection(
-            unique_fields=("discordUserId", "kickUsernameLower", "upiLower", "bankKeyLower", "cryptoLower")
+            unique_fields=("discordUserId", "kickUsernameLower", "usdtPolygonLower", "cWalletLower")
         )
         self.stream_sessions = FakeCollection(unique_fields=("sessionId",))
         self.kick_activity = FakeCollection(unique_fields=(("sessionId", "kickUsernameLower"),))
@@ -204,7 +200,7 @@ class BrokerAllianceBotTests(unittest.IsolatedAsyncioTestCase):
             discord_token="test",
             db_uri="mongodb://localhost:27017/test",
             kick_channel_slug="brokerstreamer",
-            admin_log_channel_id=1002,
+            payout_log_channel_id=1002,
             ticket_category_id=5000,
             command_prefix=",",
             min_messages=100,
@@ -212,7 +208,6 @@ class BrokerAllianceBotTests(unittest.IsolatedAsyncioTestCase):
             duplicate_hash_threshold=6,
             burst_window_seconds=60,
             burst_max_messages=25,
-            payout_amount_label="₹50",
         )
 
     def test_help_embed_and_ticket_channel_matching(self):
@@ -223,7 +218,8 @@ class BrokerAllianceBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(",kk", main_help.fields[0].value)
 
         cmd_help = build_help_embed("payways")
-        self.assertIn(",payways", cmd_help.title)
+        self.assertIn("USDT_POLYGON", cmd_help.description)
+        self.assertIn("C_WALLET", cmd_help.description)
 
         cat_chan = SimpleNamespace(id=1, name="claim-01", category_id=5000)
         name_chan = SimpleNamespace(id=2, name="ticket-raju", category_id=9999)
@@ -232,55 +228,76 @@ class BrokerAllianceBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(is_ticket_channel(name_chan, self.cfg))
         self.assertFalse(is_ticket_channel(general_chan, self.cfg))
 
-    async def test_payways_global_uniqueness_and_masking(self):
+    async def test_usdt_polygon_and_cwallet_validation_uniqueness_and_alt_flagging(self):
         db = FakeDB()
         alerts = []
 
         async def alert_fn(payload):
             alerts.append(payload)
 
-        upi = normalize_upi("Raju@okaxis")
-        bank = normalize_bank("Raju Kumar", "1234567890", "hdfc0001234")
-        crypto = normalize_crypto("TRC20", "TAbcDef1234567890")
+        # Invalid EVM address rejected
+        self.assertIsNone(normalize_usdt_polygon("0x12345"))
+        bad_save = await save_payway("u1", "u1#1", "USDT_POLYGON", "not_an_evm", db.users)
+        self.assertFalse(bad_save["ok"])
+        self.assertEqual(bad_save["code"], "INVALID_FORMAT")
 
-        r1 = await save_payway("u1", "raju#1", "upi", upi["display"], upi["lower"], db.users, alert_fn=alert_fn)
-        r2 = await save_payway("u1", "raju#1", "bank", bank["display"], bank["lower"], db.users, alert_fn=alert_fn)
-        r3 = await save_payway("u1", "raju#1", "crypto", crypto["display"], crypto["lower"], db.users, alert_fn=alert_fn)
-        self.assertTrue(r1["ok"] and r2["ok"] and r3["ok"])
+        valid_evm = "0xAbCdEf1234567890abcdef1234567890ABCDEF12"
+        self.assertIsNotNone(normalize_usdt_polygon(valid_evm))
+        self.assertIsNotNone(normalize_c_wallet("CW_998877"))
 
-        # Alt user tries same UPI (case-insensitive) -> rejected & alerted
-        dup_upi = normalize_upi("raju@OKAXIS")
+        r1 = await save_payway("u1", "u1#1", "USDT_POLYGON", valid_evm, db.users, alert_fn=alert_fn)
+        r2 = await save_payway("u1", "u1#1", "C_WALLET", "CW_998877", db.users, alert_fn=alert_fn)
+        self.assertTrue(r1["ok"] and r2["ok"])
+
+        # Alt user submits same EVM address with different casing -> rejected + both flagged altSuspect!
         alt_res = await save_payway(
-            "u2", "alt#2", "upi", dup_upi["display"], dup_upi["lower"], db.users, alert_fn=alert_fn
+            "u2",
+            "alt#2",
+            "USDT_POLYGON",
+            valid_evm.lower(),
+            db.users,
+            alert_fn=alert_fn,
         )
         self.assertFalse(alt_res["ok"])
         self.assertEqual(alt_res["code"], "ALT_CONFLICT")
         self.assertEqual(len(alerts), 1)
 
         u1_doc = await db.users.find_one({"discordUserId": "u1"})
+        u2_doc = await db.users.find_one({"discordUserId": "u2"})
+        self.assertTrue(u1_doc["altSuspect"] and u1_doc["ineligible"])
+        self.assertTrue(u2_doc["altSuspect"] and u2_doc["ineligible"])
+
+        # Alt user tries same C_WALLET lowercase -> rejected & flagged
+        alt_cw = await save_payway("u3", "alt#3", "C_WALLET", "cw_998877", db.users, alert_fn=alert_fn)
+        self.assertFalse(alt_cw["ok"])
+        self.assertEqual(len(alerts), 2)
+
         masked_text = format_payways_summary(u1_doc, masked=True)
         unmasked_text = format_payways_summary(u1_doc, masked=False)
-        self.assertNotIn("Raju@okaxis", masked_text)
-        self.assertIn("Raju@okaxis", unmasked_text)
+        self.assertNotIn(valid_evm, masked_text)
+        self.assertIn(valid_evm, unmasked_text)
+        self.assertIn("CW_998877", unmasked_text)
 
-        await remove_payway("u1", "crypto", db.users)
+        await remove_payway("u1", "C_WALLET", db.users)
         u1_after = await db.users.find_one({"discordUserId": "u1"})
-        self.assertNotIn("crypto", u1_after.get("payways", {}))
+        self.assertNotIn("C_WALLET", u1_after.get("payways", {}))
 
     async def test_mykick_lock_and_already_linked_notice(self):
         db = FakeDB()
         alerts = []
-        r1 = await link_kick_username("u1", "u1#1", "BrokerFan", db.users, alert_fn=lambda p: self._async_append(alerts, p))
+        r1 = await link_kick_username(
+            "u1", "u1#1", "BrokerFan", db.users, alert_fn=lambda p: self._async_append(alerts, p)
+        )
         self.assertTrue(r1["ok"])
 
-        # Changing Kick username without ,unlinkkick @user is blocked
         r_change = await link_kick_username("u1", "u1#1", "OtherKick", db.users)
         self.assertFalse(r_change["ok"])
         self.assertEqual(r_change["code"], "ALREADY_LOCKED")
         self.assertIn(",unlinkkick", r_change["message"])
 
-        # Another Discord user trying same Kick username (different case) -> blocked & alerted
-        r_dup = await link_kick_username("u2", "u2#2", "brokerfan", db.users, alert_fn=lambda p: self._async_append(alerts, p))
+        r_dup = await link_kick_username(
+            "u2", "u2#2", "brokerfan", db.users, alert_fn=lambda p: self._async_append(alerts, p)
+        )
         self.assertFalse(r_dup["ok"])
         self.assertEqual(len(alerts), 1)
 
@@ -317,7 +334,6 @@ class BrokerAllianceBotTests(unittest.IsolatedAsyncioTestCase):
         svc = SessionService(db=db)
         session = await svc.start_new_session("ALLIANCE99", "staff_1")
 
-        # Verify aHash + dHash catches JPEG re-encode
         png_bytes = make_test_image(invert=False, fmt="PNG")
         jpg_bytes = make_test_image(invert=False, fmt="JPEG")
         sha_p, d_p, a_p = compute_image_hashes(png_bytes)
@@ -325,10 +341,10 @@ class BrokerAllianceBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(sha_p, sha_j)
         self.assertLessEqual(min(hamming_distance_hex(d_p, d_j), hamming_distance_hex(a_p, a_j)), 4)
 
-        # Register user + UPI + live Kick stats
+        evm = "0x1111111111111111111111111111111111111111"
         await link_kick_username("u_ok", "ok#1", "AllianceFan", db.users)
-        upi = normalize_upi("alliance@upi")
-        await save_payway("u_ok", "ok#1", "upi", upi["display"], upi["lower"], db.users)
+        await save_payway("u_ok", "ok#1", "USDT_POLYGON", evm, db.users)
+        await save_payway("u_ok", "ok#1", "C_WALLET", "cwallet_ok_1", db.users)
 
         now = time.time()
         v_ok = tracker.get_stats("AllianceFan")
@@ -366,10 +382,9 @@ class BrokerAllianceBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res["all_passed"])
         embed = build_verification_summary_embed(res, "<@u_ok>", self.cfg)
         self.assertEqual(embed.title, "Payout Verification Summary")
-        self.assertIn("₹50", embed.description)
-        self.assertIn("alliance@upi", embed.fields[2].value)
+        self.assertIn(evm, embed.fields[2].value)
+        self.assertIn("cwallet_ok_1", embed.fields[2].value)
 
-        # Re-uploading re-encoded JPEG in another ticket is flagged as duplicate
         res_dup = await verify_ticket_screenshot(
             discord_user_id="u_other",
             discord_tag="other#2",
@@ -388,7 +403,6 @@ class BrokerAllianceBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res_dup["all_passed"])
         self.assertFalse(res_dup["checks"]["unique_image"])
 
-        # Burst detection test
         burst = detect_rapid_fire_burst([now - i * 0.5 for i in range(26)], 60, 25)
         self.assertTrue(burst["is_burst"])
 

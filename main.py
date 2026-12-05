@@ -9,10 +9,7 @@ import aiohttp
 import discord
 from discord.ext import commands
 
-from bot.anti_alt import (
-    format_payways_summary,
-    link_kick_username,
-)
+from bot.anti_alt import format_payways_summary, link_kick_username
 from bot.config import BotConfig, load_config
 from bot.db import Database
 from bot.health_server import HealthServer
@@ -41,31 +38,41 @@ COMMAND_HELP_DETAILS = {
     },
     "payways": {
         "usage": ",payways",
-        "description": "Opens your private payment menu (DM or ephemeral button) to Add, Edit, or Remove UPI, Bank, and Crypto details. All payout handles are strictly unique across Discord accounts.",
+        "description": (
+            "View, add, edit, or remove your `USDT_POLYGON` (EVM `0x...` address) and `C_WALLET` ID/address "
+            "privately via interactive buttons/modals. Duplicate addresses/IDs across accounts are blocked and flagged."
+        ),
     },
     "mykick": {
         "usage": ",mykick <kick_username>",
-        "description": "Links your Kick username 1-to-1 with your Discord account. Duplicate Kick usernames across accounts are blocked. Once linked, changes require an admin to run `,unlinkkick @user`.",
+        "description": (
+            "Links your Kick username 1-to-1 with your Discord user ID (case-insensitive uniqueness). "
+            "Changes require staff approval via `,unlinkkick @user`."
+        ),
     },
     "kk": {
         "usage": ",kk [discord_username | @mention | user_id]",
-        "description": "With no arguments, shows the top 10 registered members ranked by live Kick chat message count. With a target user, shows their Kick username, message count, active chat span, burst-spam status, and registered payment details (masked for non-staff).",
+        "description": (
+            "With no arguments, shows the top 10 registered members by live Kick chat message count. "
+            "With a target member, shows their linked Kick handle, message count, active chat span, "
+            "burst-spam status, and `USDT_POLYGON` / `C_WALLET` details (masked for non-staff)."
+        ),
     },
     "newstream": {
         "usage": ",newstream [secret_code]",
-        "description": "Admin command: archives the completed stream leaderboard/stats, resets live Kick & Discord counters, and optionally sets a stream verification code.",
+        "description": "Admin command: archives completed stream stats, resets live Kick counters, and optionally sets a stream verification code.",
     },
     "unlinkkick": {
         "usage": ",unlinkkick <@user | user_id>",
-        "description": "Admin command: unlinks a user's Kick username so they can bind a different Kick account.",
+        "description": "Admin command: unlinks a member's Kick username so they can link a new one.",
     },
     "unflag": {
         "usage": ",unflag <@user | user_id>",
-        "description": "Admin command: clears an anti-alt or rapid-fire burst ineligible flag on a user.",
+        "description": "Admin command: clears alt-suspect / burst flags on a member.",
     },
     "exportpayouts": {
         "usage": ",exportpayouts [session_id]",
-        "description": "Admin command: exports verified payout claims for the current or specified stream session as CSV.",
+        "description": "Admin command: exports verified payout claims (with `USDT_POLYGON` and `C_WALLET`) as CSV.",
     },
 }
 
@@ -144,7 +151,7 @@ def build_help_embed(command_name: Optional[str] = None) -> discord.Embed:
     embed = discord.Embed(
         title="Broker Alliance Bot — Help",
         description=(
-            "Official Kick watchtime, anti-alt, and payout verification bot.\n"
+            "Official Kick watchtime, anti-alt, and **USDT (Polygon) + C Wallet** payout bot.\n"
             "Use `,help <command>` for detailed info on any command."
         ),
         color=discord.Color.blurple(),
@@ -153,19 +160,19 @@ def build_help_embed(command_name: Optional[str] = None) -> discord.Embed:
         name="Public Commands",
         value=(
             "**`,help [command]`** — Show this help menu or command details\n"
-            "**`,payways`** — Manage your UPI, Bank & Crypto payout details privately\n"
+            "**`,payways`** — Manage your `USDT_POLYGON` & `C_WALLET` payout details privately\n"
             "**`,mykick <kick_username>`** — Link your Kick username 1-to-1 to your Discord\n"
-            "**`,kk`** — Top 10 registered viewers ranked by live Kick messages\n"
-            "**`,kk <discord_username>`** — View a member's Kick stats, burst status & payways"
+            "**`,kk`** — Top 10 registered members ranked by live Kick chat messages\n"
+            "**`,kk <discord_username>`** — View a member's Kick stats, burst status & payout info"
         ),
         inline=False,
     )
     embed.add_field(
         name="Ticket Payout Verification",
         value=(
-            "Upload your `!watchtime` Kick chat screenshot inside your `ticket-*` channel. "
-            "The bot verifies image uniqueness, OCR (`kick_username`, `!watchtime`, stream code), "
-            "`100+` Kick messages, `>= 45m` active span, and anti-burst checks."
+            "Upload your `!watchtime` Kick chat screenshot inside a `ticket-*` channel. "
+            "The bot checks image uniqueness (perceptual + SHA-256), OCR (`kick_username`, `!watchtime`, stream code), "
+            "`100+` Kick messages, `>= 45m` active span, and rapid-fire burst protection."
         ),
         inline=False,
     )
@@ -183,8 +190,8 @@ class BrokerAllianceBot(commands.Bot):
     def __init__(self, config: BotConfig):
         intents = discord.Intents.default()
         intents.message_content = True
-        intents.guilds = True
         intents.members = True
+        intents.guilds = True
         intents.messages = True
 
         super().__init__(
@@ -202,7 +209,7 @@ class BrokerAllianceBot(commands.Bot):
             watch_gap_cap_minutes=config.watch_gap_cap_minutes,
         )
         self.ocr_service = OcrService(concurrency=1)
-        self.payout_log = PayoutLogService(self, config.admin_log_channel_id)
+        self.payout_log = PayoutLogService(self, config.payout_log_channel_id)
         self.health_server = HealthServer(
             port=config.port,
             db=self.db,
@@ -215,7 +222,7 @@ class BrokerAllianceBot(commands.Bot):
 
     async def setup_hook(self) -> None:
         await self.db.connect()
-        print("[DB] Connected to MongoDB and ensured unique indexes.")
+        print("[DB] Connected to database and ensured unique indexes.")
 
         active_session = await self.session_service.load_or_create_active_session()
         warmed = await self.telemetry_cache.warm_for_session(
@@ -269,7 +276,7 @@ class BrokerAllianceBot(commands.Bot):
     def _is_tracked_discord_channel(self, message: discord.Message) -> bool:
         if not message.guild:
             return False
-        if message.channel.id == self.cfg.admin_log_channel_id:
+        if message.channel.id == self.cfg.payout_log_channel_id:
             return False
         if is_ticket_channel(message.channel, self.cfg):
             return False
@@ -281,13 +288,13 @@ class BrokerAllianceBot(commands.Bot):
         if message.author.bot or not message.guild:
             return
 
-        # Process commands first (even inside tickets, e.g. ,kk or ,payways)
+        # Process commands first (even inside tickets)
         ctx = await self.get_context(message)
         if ctx.valid:
             await self.invoke(ctx)
             return
 
-        # Automated screenshot checker inside ticket channels
+        # Automated ticket screenshot checker
         if is_ticket_channel(message.channel, self.cfg):
             attachment = find_image_attachment(message.attachments)
             if attachment:
@@ -396,7 +403,7 @@ def register_commands(bot: BrokerAllianceBot) -> None:
                 alert_fn=bot.payout_log.alert_anti_alt_conflict,
             )
             await ctx.reply(
-                "Your DMs are closed. Click below to open your payment methods privately (ephemeral):",
+                "Your DMs are closed. Click below to manage `USDT_POLYGON` & `C_WALLET` privately (ephemeral):",
                 view=launcher,
             )
 
@@ -417,7 +424,7 @@ def register_commands(bot: BrokerAllianceBot) -> None:
         if res["ok"]:
             msg = (
                 f"Your Kick username is already linked to `{res['kick_username']}`. "
-                "Changes require admin approval (`,unlinkkick @user`)."
+                "Changes require staff approval (`,unlinkkick @user`)."
                 if res.get("already_linked")
                 else f"Linked your Discord account 1-to-1 to Kick username `{res['kick_username']}`."
             )
@@ -428,7 +435,6 @@ def register_commands(bot: BrokerAllianceBot) -> None:
     @bot.command(name="kk")
     async def cmd_kk(ctx: commands.Context, *, target: Optional[str] = None):
         if not target:
-            # Top 10 registered members ranked by live Kick chat message count
             rows = []
             cursor = bot.db.users.find(
                 {"kickUsernameLower": {"$type": "string"}},
@@ -487,11 +493,11 @@ def register_commands(bot: BrokerAllianceBot) -> None:
             span_min = 0.0
             burst = {"is_burst": False, "reason": None}
 
-        ineligible = bool(user_doc.get("ineligible")) if user_doc else False
-        if ineligible:
-            burst_status = f"Flagged ({user_doc.get('ineligibleReason') or 'Ineligible'})"
+        is_flagged = bool(user_doc.get("ineligible") or user_doc.get("altSuspect")) if user_doc else False
+        if is_flagged:
+            burst_status = f"Flagged ({user_doc.get('ineligibleReason') or 'Alt-Suspect / Ineligible'})"
         elif burst["is_burst"]:
-            burst_status = f"Burst Detected ({burst['reason']})"
+            burst_status = f"Burst Warning ({burst['reason']})"
         else:
             burst_status = "Clean (No burst spam)"
 
@@ -501,7 +507,7 @@ def register_commands(bot: BrokerAllianceBot) -> None:
         display_name = str(member) if member else (user_doc.get("discordTag") if user_doc else uid)
         embed = discord.Embed(
             title=f"Member Kick Stats — {display_name}",
-            color=discord.Color.red() if (ineligible or burst["is_burst"]) else discord.Color.blurple(),
+            color=discord.Color.red() if (is_flagged or burst["is_burst"]) else discord.Color.blurple(),
         )
         embed.add_field(
             name="Linked Kick",
@@ -510,9 +516,9 @@ def register_commands(bot: BrokerAllianceBot) -> None:
         )
         embed.add_field(name="Kick Messages", value=str(msg_count), inline=True)
         embed.add_field(name="Active Chat Span", value=f"{span_min:.1f}m", inline=True)
-        embed.add_field(name="Burst / Flag Status", value=burst_status, inline=False)
+        embed.add_field(name="Burst / Alt Status", value=burst_status, inline=False)
         embed.add_field(
-            name="Registered Payways" + ("" if caller_is_staff else " (Masked)"),
+            name="Payout Details" + ("" if caller_is_staff else " (Masked)"),
             value=payways_text,
             inline=False,
         )
@@ -544,9 +550,9 @@ def register_commands(bot: BrokerAllianceBot) -> None:
             )
         lines.append(f"**New Stream Session:** `{new_sess['sessionId']}`")
         lines.append(
-            f"**Secret Verification Code:** `{new_sess['code']}`"
+            f"**Stream Verification Code:** `{new_sess['code']}`"
             if new_sess.get("code")
-            else "**Secret Verification Code:** None (optional)"
+            else "**Stream Verification Code:** None (optional)"
         )
         lines.append("Live `KickChatTracker` counters reset for the new day.")
 
@@ -591,11 +597,18 @@ def register_commands(bot: BrokerAllianceBot) -> None:
             return
         res = await bot.db.users.update_one(
             {"discordUserId": target_id},
-            {"$set": {"ineligible": False, "ineligibleReason": None, "flaggedAt": None}},
+            {
+                "$set": {
+                    "ineligible": False,
+                    "altSuspect": False,
+                    "ineligibleReason": None,
+                    "flaggedAt": None,
+                }
+            },
         )
         bot.telemetry_cache.sync_identity(target_id, ineligible=False, ineligible_reason=None)
         await ctx.reply(
-            f"Cleared flag for <@{target_id}>."
+            f"Cleared alt-suspect / ineligible flags for <@{target_id}>."
             if res.matched_count
             else f"No record found for `{target_id}`."
         )
@@ -626,7 +639,8 @@ def register_commands(bot: BrokerAllianceBot) -> None:
             [
                 "discordUserId",
                 "kickUsername",
-                "payoutId",
+                "USDT_POLYGON",
+                "C_WALLET",
                 "kickMessageCount",
                 "kickActiveSpanMinutes",
                 "verifiedAt",
@@ -637,7 +651,8 @@ def register_commands(bot: BrokerAllianceBot) -> None:
                 [
                     c["discordUserId"],
                     c["kickUsername"],
-                    c.get("payoutId") or "",
+                    c.get("usdtPolygon") or "",
+                    c.get("cWallet") or "",
                     c.get("kickMessageCount", 0),
                     c.get("kickActiveSpanMinutes", 0),
                     c["verifiedAt"].isoformat() if c.get("verifiedAt") else "",

@@ -3,25 +3,25 @@ import discord
 
 
 class PayoutLogService:
-    """Sends structured embeds to ADMIN_LOG_CHANNEL_ID for alt conflicts, flags, and payouts."""
+    """Sends structured embeds to PAYOUT_LOG_CHANNEL_ID for alt-suspects, flags, and payouts."""
 
-    def __init__(self, bot: discord.Client, admin_log_channel_id: int):
+    def __init__(self, bot: discord.Client, payout_log_channel_id: int):
         self.bot = bot
-        self.admin_log_channel_id = admin_log_channel_id
+        self.payout_log_channel_id = payout_log_channel_id
         self._cached_channel: Optional[discord.abc.Messageable] = None
 
     async def _get_channel(self) -> Optional[discord.abc.Messageable]:
         if self._cached_channel is not None:
             return self._cached_channel
-        if not self.admin_log_channel_id:
+        if not self.payout_log_channel_id:
             return None
 
-        channel = self.bot.get_channel(self.admin_log_channel_id)
+        channel = self.bot.get_channel(self.payout_log_channel_id)
         if channel is None:
             try:
-                channel = await self.bot.fetch_channel(self.admin_log_channel_id)
+                channel = await self.bot.fetch_channel(self.payout_log_channel_id)
             except Exception as exc:
-                print(f"[AdminLog] Failed to fetch ADMIN_LOG_CHANNEL_ID: {exc}")
+                print(f"[PayoutLog] Failed to fetch PAYOUT_LOG_CHANNEL_ID: {exc}")
                 return None
 
         if isinstance(channel, discord.abc.Messageable):
@@ -34,10 +34,10 @@ class PayoutLogService:
         if not channel:
             return
         embed = discord.Embed(
-            title="Anti-Alt Conflict Blocked",
+            title="Alt-Suspect Conflict Flagged",
             description=(
                 f"Duplicate **{payload['field_label']}** submission rejected. "
-                "Both Discord accounts have been flagged."
+                "Both Discord accounts have been flagged as **alt-suspects**."
             ),
             color=discord.Color.red(),
         )
@@ -55,7 +55,7 @@ class PayoutLogService:
             name="Conflicting Value", value=f"`{payload['value_display']}`", inline=False
         )
         embed.add_field(
-            name="Details", value=payload.get("reason", "Global unique constraint violation"), inline=False
+            name="Details", value=payload.get("reason", "Unique constraint violation"), inline=False
         )
         await channel.send(embed=embed)
 
@@ -148,18 +148,19 @@ class PayoutLogService:
         )
         embed.add_field(name="Kick Username", value=f"`{claim['kickUsername']}`", inline=True)
         embed.add_field(
-            name="Payout ID",
-            value=f"`{claim.get('payoutId') or 'See ticket payways'}`",
-            inline=True,
+            name="USDT_POLYGON",
+            value=f"`{claim.get('usdtPolygon') or 'Not set'}`",
+            inline=False,
+        )
+        embed.add_field(
+            name="C_WALLET",
+            value=f"`{claim.get('cWallet') or 'Not set'}`",
+            inline=False,
         )
         embed.add_field(name="Kick Messages", value=str(claim["kickMessageCount"]), inline=True)
         embed.add_field(
             name="Kick Active Span", value=f"{claim['kickActiveSpanMinutes']:.1f}m", inline=True
         )
-        embed.add_field(
-            name="Session",
-            value=f"`{claim['sessionId']}`",
-            inline=True,
-        )
+        embed.add_field(name="Session", value=f"`{claim['sessionId']}`", inline=True)
         embed.add_field(name="Ticket Link", value=message_url or "N/A", inline=False)
         await channel.send(embed=embed)

@@ -71,7 +71,7 @@ async def verify_ticket_screenshot(
     """Run all ticket screenshot, OCR, anti-alt, and live KickChatTracker checks."""
     user_doc = await db.users.find_one({"discordUserId": discord_user_id})
     kick_username = user_doc.get("kickUsername") if user_doc else None
-    ineligible = bool(user_doc.get("ineligible")) if user_doc else False
+    ineligible = bool(user_doc.get("ineligible") or user_doc.get("altSuspect")) if user_doc else False
     ineligible_reason = user_doc.get("ineligibleReason") if user_doc else None
 
     session_id = active_session["sessionId"] if active_session else "default"
@@ -225,13 +225,13 @@ async def verify_ticket_screenshot(
     if all_passed:
         await db.screenshot_proofs.update_one({"sha256": sha256}, {"$set": {"passed": True}})
         payways = (user_doc or {}).get("payways") or {}
-        primary_payout = payways.get("upi") or payways.get("bank") or payways.get("crypto")
         claim = {
             "sessionId": session_id,
             "sessionCode": session_code,
             "discordUserId": discord_user_id,
             "kickUsername": kick_username,
-            "payoutId": primary_payout,
+            "usdtPolygon": payways.get("USDT_POLYGON"),
+            "cWallet": payways.get("C_WALLET"),
             "kickMessageCount": kick_msg_count,
             "kickActiveSpanMinutes": round(kick_span_min, 2),
             "proofMessageId": message_id,
@@ -275,7 +275,7 @@ def build_verification_summary_embed(
     embed = discord.Embed(
         title="Payout Verification Summary",
         description=(
-            f"Verification **PASSED** — Ready for **{config.payout_amount_label}** payout!"
+            "Verification **PASSED** — All automated checks cleared for payout!"
             if passed
             else "Verification **FAILED** — Review the failed checks below."
         ),
@@ -320,7 +320,7 @@ def build_verification_summary_embed(
         inline=True,
     )
     embed.add_field(
-        name=f"Saved `,payways` ({config.payout_amount_label})",
+        name="Saved Payout Info (`USDT_POLYGON` / `C_WALLET`)",
         value=format_payways_summary(result.get("user_doc"), masked=False),
         inline=True,
     )

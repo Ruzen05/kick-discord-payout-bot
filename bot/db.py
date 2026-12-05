@@ -3,7 +3,7 @@ from pymongo import ASCENDING, AsyncMongoClient, IndexModel
 
 
 class Database:
-    """Async MongoDB wrapper enforcing strict global uniqueness across Discord, Kick, and Payways."""
+    """Async MongoDB wrapper enforcing strict global uniqueness across Discord, Kick, USDT_POLYGON, and C_WALLET."""
 
     def __init__(self, uri: str, db_name: Optional[str] = None):
         self.uri = uri
@@ -36,21 +36,17 @@ class Database:
                     partialFilterExpression={"kickUsernameLower": {"$type": "string"}},
                 ),
                 IndexModel(
-                    [("upiLower", ASCENDING)],
+                    [("usdtPolygonLower", ASCENDING)],
                     unique=True,
-                    partialFilterExpression={"upiLower": {"$type": "string"}},
+                    partialFilterExpression={"usdtPolygonLower": {"$type": "string"}},
                 ),
                 IndexModel(
-                    [("bankKeyLower", ASCENDING)],
+                    [("cWalletLower", ASCENDING)],
                     unique=True,
-                    partialFilterExpression={"bankKeyLower": {"$type": "string"}},
-                ),
-                IndexModel(
-                    [("cryptoLower", ASCENDING)],
-                    unique=True,
-                    partialFilterExpression={"cryptoLower": {"$type": "string"}},
+                    partialFilterExpression={"cWalletLower": {"$type": "string"}},
                 ),
                 IndexModel([("activeSessionId", ASCENDING)]),
+                IndexModel([("altSuspect", ASCENDING)]),
                 IndexModel([("ineligible", ASCENDING)]),
             ]
         )

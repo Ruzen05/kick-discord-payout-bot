@@ -11,8 +11,6 @@ services:
         value: "8080"
       - key: COMMAND_PREFIX
         value: ","
-      - key: PAYOUT_AMOUNT_LABEL
-        value: "₹50"
       - key: FLUSH_INTERVAL_SECONDS
         value: "30"
       - key: MIN_MESSAGES
@@ -29,9 +27,9 @@ services:
         sync: false
       - key: KICK_CHANNEL_SLUG
         sync: false
-      - key: MONGO_URI
+      - key: DATABASE_URL
         sync: false
-      - key: ADMIN_LOG_CHANNEL_ID
+      - key: PAYOUT_LOG_CHANNEL_ID
         sync: false
       - key: TICKET_CATEGORY_ID
         sync: false

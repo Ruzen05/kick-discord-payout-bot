@@ -29,7 +29,7 @@ class BotConfig:
     discord_token: str
     db_uri: str
     kick_channel_slug: str
-    admin_log_channel_id: int
+    payout_log_channel_id: int
     ticket_category_id: int = 0
     proof_channel_id: int = 0
     tracked_channel_ids: Set[int] = field(default_factory=set)
@@ -44,18 +44,17 @@ class BotConfig:
     burst_max_messages: int = 25
     watch_gap_cap_minutes: int = 5
     max_image_bytes: int = 10 * 1024 * 1024
-    payout_amount_label: str = "₹50"
 
 
 def load_config(validate: bool = True) -> BotConfig:
     load_dotenv()
 
     discord_token = os.getenv("DISCORD_TOKEN", "").strip()
-    db_uri = (os.getenv("MONGO_URI") or os.getenv("DATABASE_URL") or "").strip()
+    db_uri = (os.getenv("DATABASE_URL") or os.getenv("MONGO_URI") or "").strip()
     kick_channel_slug = os.getenv("KICK_CHANNEL_SLUG", "").strip().lower()
 
-    admin_log_channel_id = _parse_int("ADMIN_LOG_CHANNEL_ID", 0, minimum=0) or _parse_int(
-        "PAYOUT_LOG_CHANNEL_ID", 0, minimum=0
+    payout_log_channel_id = _parse_int("PAYOUT_LOG_CHANNEL_ID", 0, minimum=0) or _parse_int(
+        "ADMIN_LOG_CHANNEL_ID", 0, minimum=0
     )
     ticket_category_id = _parse_int("TICKET_CATEGORY_ID", 0, minimum=0)
     proof_channel_id = _parse_int("PROOF_CHANNEL_ID", 0, minimum=0)
@@ -67,7 +66,7 @@ def load_config(validate: bool = True) -> BotConfig:
         discord_token=discord_token,
         db_uri=db_uri,
         kick_channel_slug=kick_channel_slug,
-        admin_log_channel_id=admin_log_channel_id,
+        payout_log_channel_id=payout_log_channel_id,
         ticket_category_id=ticket_category_id,
         proof_channel_id=proof_channel_id,
         tracked_channel_ids=_parse_id_set(os.getenv("TRACKED_CHANNEL_IDS", "")),
@@ -82,7 +81,6 @@ def load_config(validate: bool = True) -> BotConfig:
         burst_max_messages=_parse_int("BURST_MAX_MESSAGES", 25, minimum=5),
         watch_gap_cap_minutes=_parse_int("WATCH_GAP_CAP_MINUTES", 5, minimum=1),
         max_image_bytes=_parse_int("MAX_IMAGE_BYTES", 10 * 1024 * 1024, minimum=1024),
-        payout_amount_label=os.getenv("PAYOUT_AMOUNT_LABEL", "₹50").strip() or "₹50",
     )
 
     if validate:
@@ -90,11 +88,11 @@ def load_config(validate: bool = True) -> BotConfig:
         if not cfg.discord_token:
             missing.append("DISCORD_TOKEN")
         if not cfg.db_uri:
-            missing.append("MONGO_URI (or DATABASE_URL)")
+            missing.append("DATABASE_URL (or MONGO_URI)")
         if not cfg.kick_channel_slug:
             missing.append("KICK_CHANNEL_SLUG")
-        if not cfg.admin_log_channel_id:
-            missing.append("ADMIN_LOG_CHANNEL_ID")
+        if not cfg.payout_log_channel_id:
+            missing.append("PAYOUT_LOG_CHANNEL_ID")
         if missing:
             raise ValueError(f"Missing required environment variables: {', '.join(missing)}")
 

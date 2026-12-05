@@ -1,21 +1,21 @@
 # Broker Alliance Bot
 
-Python `discord.py` bot (`,` command prefix, `message_content` intent) for live Kick chat tracking (`kick_tracker.py`), strict 1-to-1 anti-alt locks across Kick/UPI/Bank/Crypto, batched MongoDB persistence, and automated ticket screenshot payout verification (`₹50`).
+Python `discord.py` bot (`message_content` and `members` intents, `,` command prefix) with live Kick tracking (`kick_tracker.py`), 30-second batched database persistence (`DATABASE_URL`), **USDT (Polygon)** + **C Wallet** payout management, strict anti-alt locks, and automated ticket screenshot verification.
 
 ## Commands
-- `,help [command]` — Show the Broker Alliance Bot help embed or per-command details
-- `,payways` — Private DM / ephemeral interactive menu to Add, Edit, or Remove UPI, Bank & Crypto (globally unique across all Discord users)
-- `,mykick <kick_username>` — Link your Kick username 1-to-1 (changes require admin `,unlinkkick @user`)
-- `,kk` — Top 10 registered members ranked by live Kick chat messages
-- `,kk <discord_username>` — Target user's Kick stats, active span, burst-spam flag status & payways (masked for non-staff)
-- `,newstream [secret_code]` *(Staff)* — Archive completed stream leaderboard/stats, reset counters, and optionally set a verification code
-- `,unlinkkick @user` *(Staff)* — Unlink a user's Kick username
-- `,unflag @user` *(Staff)* — Clear anti-alt/burst flag
-- `,exportpayouts [session_id]` *(Staff)* — Export verified payout claims as CSV
+- `,help [command]` — Show Broker Alliance Bot help or per-command details
+- `,payways` — View, add, edit, or remove `USDT_POLYGON` (`0x...`) and `C_WALLET` payout methods privately via buttons/modals (globally unique across all Discord users; duplicates flag both accounts as alt-suspects in `PAYOUT_LOG_CHANNEL_ID`)
+- `,mykick <kick_username>` — Link Kick username 1-to-1 (changes require staff `,unlinkkick @user`)
+- `,kk` — Top 10 registered members by live Kick chat message count
+- `,kk <discord_username>` — Target user's Kick handle, message count, active chat span, burst-spam warning, and `USDT_POLYGON` / `C_WALLET` details (masked for non-staff, unmasked for staff)
+- `,newstream [secret_code]` *(Admin)* — Archive completed stream stats, reset live counters, and set optional stream code
+- `,unlinkkick @user` *(Admin)* — Unlink a member's Kick username
+- `,unflag @user` *(Admin)* — Clear alt-suspect / burst flags
+- `,exportpayouts [session_id]` *(Admin)* — Export verified payout claims CSV
 
-## Automated Ticket Checker
-Any image uploaded in a channel under `TICKET_CATEGORY_ID` or named `ticket-*` automatically runs:
-1. Perceptual `dHash` + `aHash` + exact `SHA-256` deduplication across all historical proofs
-2. `pytesseract` OCR verification (`kick_username`, `!watchtime`, and active `,newstream` code if set)
-3. Live `KickChatTracker` check (`>= 100` messages, `>= 45` min active span, no rapid-fire macro burst)
-4. Replies in-ticket with a **Payout Verification Summary** embed (✅/❌ per check, `,kk` stats, and saved `,payways` for immediate `₹50` payout).
+## Automated Ticket Verification
+When an image is posted in a ticket channel (`TICKET_CATEGORY_ID` or channel name starting with `ticket-`):
+1. Perceptual (`dHash` + `aHash`) + `SHA-256` deduplication against all prior uploads
+2. `pytesseract` OCR check for linked `kick_username`, `!watchtime`, and active stream code
+3. Live `KickChatTracker` check (`>= 100` messages, `>= 45` min active span, no rapid-fire bursts)
+4. Replies inside the ticket with a **Payout Verification Summary** embed (✅/❌ per check) plus `USDT_POLYGON` / `C_WALLET` details.
