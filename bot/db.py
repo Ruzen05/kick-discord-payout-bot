@@ -3,7 +3,7 @@ from pymongo import ASCENDING, AsyncMongoClient, IndexModel
 
 
 class Database:
-    """Async MongoDB wrapper enforcing strict 1-to-1-to-1 unique indexes."""
+    """Async MongoDB wrapper enforcing strict global uniqueness across Discord, Kick, and Payways."""
 
     def __init__(self, uri: str, db_name: Optional[str] = None):
         self.uri = uri
@@ -20,7 +20,7 @@ class Database:
             serverSelectionTimeoutMS=10_000,
             socketTimeoutMS=45_000,
         )
-        default_db = self.client.get_default_database(default="kickbot")
+        default_db = self.client.get_default_database(default="broker_alliance")
         self.db = self.client[self.db_name] if self.db_name else default_db
         await self.client.admin.command("ping")
         await self._ensure_indexes()
@@ -36,9 +36,19 @@ class Database:
                     partialFilterExpression={"kickUsernameLower": {"$type": "string"}},
                 ),
                 IndexModel(
-                    [("payoutIdLower", ASCENDING)],
+                    [("upiLower", ASCENDING)],
                     unique=True,
-                    partialFilterExpression={"payoutIdLower": {"$type": "string"}},
+                    partialFilterExpression={"upiLower": {"$type": "string"}},
+                ),
+                IndexModel(
+                    [("bankKeyLower", ASCENDING)],
+                    unique=True,
+                    partialFilterExpression={"bankKeyLower": {"$type": "string"}},
+                ),
+                IndexModel(
+                    [("cryptoLower", ASCENDING)],
+                    unique=True,
+                    partialFilterExpression={"cryptoLower": {"$type": "string"}},
                 ),
                 IndexModel([("activeSessionId", ASCENDING)]),
                 IndexModel([("ineligible", ASCENDING)]),
@@ -66,6 +76,7 @@ class Database:
             [
                 IndexModel([("sha256", ASCENDING)], unique=True),
                 IndexModel([("dhash", ASCENDING)]),
+                IndexModel([("ahash", ASCENDING)]),
                 IndexModel([("sessionId", ASCENDING)]),
             ]
         )

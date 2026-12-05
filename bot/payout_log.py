@@ -3,25 +3,25 @@ import discord
 
 
 class PayoutLogService:
-    """Sends structured embeds to PAYOUT_LOG_CHANNEL_ID for payouts, anti-alt, and flags."""
+    """Sends structured embeds to ADMIN_LOG_CHANNEL_ID for alt conflicts, flags, and payouts."""
 
-    def __init__(self, bot: discord.Client, payout_log_channel_id: int):
+    def __init__(self, bot: discord.Client, admin_log_channel_id: int):
         self.bot = bot
-        self.payout_log_channel_id = payout_log_channel_id
+        self.admin_log_channel_id = admin_log_channel_id
         self._cached_channel: Optional[discord.abc.Messageable] = None
 
     async def _get_channel(self) -> Optional[discord.abc.Messageable]:
         if self._cached_channel is not None:
             return self._cached_channel
-        if not self.payout_log_channel_id:
+        if not self.admin_log_channel_id:
             return None
 
-        channel = self.bot.get_channel(self.payout_log_channel_id)
+        channel = self.bot.get_channel(self.admin_log_channel_id)
         if channel is None:
             try:
-                channel = await self.bot.fetch_channel(self.payout_log_channel_id)
+                channel = await self.bot.fetch_channel(self.admin_log_channel_id)
             except Exception as exc:
-                print(f"[PayoutLog] Failed to fetch PAYOUT_LOG_CHANNEL_ID: {exc}")
+                print(f"[AdminLog] Failed to fetch ADMIN_LOG_CHANNEL_ID: {exc}")
                 return None
 
         if isinstance(channel, discord.abc.Messageable):
@@ -34,10 +34,10 @@ class PayoutLogService:
         if not channel:
             return
         embed = discord.Embed(
-            title="Anti-Alt Violation Flagged",
+            title="Anti-Alt Conflict Blocked",
             description=(
-                f"Duplicate **{payload['field_label']}** submission blocked. "
-                "Both Discord accounts have been marked **ineligible**."
+                f"Duplicate **{payload['field_label']}** submission rejected. "
+                "Both Discord accounts have been flagged."
             ),
             color=discord.Color.red(),
         )
@@ -54,7 +54,9 @@ class PayoutLogService:
         embed.add_field(
             name="Conflicting Value", value=f"`{payload['value_display']}`", inline=False
         )
-        embed.add_field(name="Details", value=payload.get("reason", "1-to-1-to-1 conflict"), inline=False)
+        embed.add_field(
+            name="Details", value=payload.get("reason", "Global unique constraint violation"), inline=False
+        )
         await channel.send(embed=embed)
 
     async def alert_duplicate_screenshot(
@@ -70,7 +72,7 @@ class PayoutLogService:
         if not channel:
             return
         embed = discord.Embed(
-            title="Duplicate / Reused Screenshot Rejected",
+            title="Duplicate / Reused Ticket Screenshot Flagged",
             color=discord.Color.orange(),
         )
         embed.add_field(
@@ -91,7 +93,7 @@ class PayoutLogService:
             value=f"`{existing_proof.get('sessionId', 'unknown')}`",
             inline=True,
         )
-        embed.add_field(name="Rejected Message", value=message_url or "N/A", inline=False)
+        embed.add_field(name="Ticket Message", value=message_url or "N/A", inline=False)
         await channel.send(embed=embed)
 
     async def alert_suspicious_activity(
@@ -107,7 +109,7 @@ class PayoutLogService:
         if not channel:
             return
         embed = discord.Embed(
-            title=f"Auto-Flagged Proof Submission: {flag_type}",
+            title=f"Ticket Auto-Flag: {flag_type}",
             color=discord.Color.dark_gold(),
         )
         embed.add_field(
@@ -117,7 +119,18 @@ class PayoutLogService:
         )
         embed.add_field(name="Kick Username", value=f"`{kick_username}`", inline=True)
         embed.add_field(name="Details", value=details, inline=False)
-        embed.add_field(name="Proof Link", value=message_url or "N/A", inline=False)
+        embed.add_field(name="Ticket Link", value=message_url or "N/A", inline=False)
+        await channel.send(embed=embed)
+
+    async def log_admin_action(self, title: str, description: str) -> None:
+        channel = await self._get_channel()
+        if not channel:
+            return
+        embed = discord.Embed(
+            title=title,
+            description=description,
+            color=discord.Color.blurple(),
+        )
         await channel.send(embed=embed)
 
     async def log_eligible_payout(self, claim: Dict[str, Any], message_url: str) -> None:
@@ -125,7 +138,7 @@ class PayoutLogService:
         if not channel:
             return
         embed = discord.Embed(
-            title="Eligible Payout Verified",
+            title="Ticket Payout Verification Passed",
             color=discord.Color.green(),
         )
         embed.add_field(
@@ -136,18 +149,17 @@ class PayoutLogService:
         embed.add_field(name="Kick Username", value=f"`{claim['kickUsername']}`", inline=True)
         embed.add_field(
             name="Payout ID",
-            value=f"`{claim.get('payoutId') or 'NOT_SET (!setpayout)'}`",
+            value=f"`{claim.get('payoutId') or 'See ticket payways'}`",
             inline=True,
         )
         embed.add_field(name="Kick Messages", value=str(claim["kickMessageCount"]), inline=True)
         embed.add_field(
             name="Kick Active Span", value=f"{claim['kickActiveSpanMinutes']:.1f}m", inline=True
         )
-        embed.add_field(name="Discord Messages", value=str(claim.get("discordMessageCount", 0)), inline=True)
         embed.add_field(
             name="Session",
-            value=f"`{claim['sessionId']}` (code: `{claim['sessionCode']}`)",
-            inline=False,
+            value=f"`{claim['sessionId']}`",
+            inline=True,
         )
-        embed.add_field(name="Proof Link", value=message_url or "N/A", inline=False)
+        embed.add_field(name="Ticket Link", value=message_url or "N/A", inline=False)
         await channel.send(embed=embed)

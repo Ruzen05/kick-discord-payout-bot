@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: kick-discord-payout-bot
+    name: broker-alliance-bot
     runtime: docker
     plan: free
     region: oregon
@@ -10,14 +10,16 @@ services:
       - key: PORT
         value: "8080"
       - key: COMMAND_PREFIX
-        value: "!"
+        value: ","
+      - key: PAYOUT_AMOUNT_LABEL
+        value: "₹50"
       - key: FLUSH_INTERVAL_SECONDS
         value: "30"
       - key: MIN_MESSAGES
         value: "100"
       - key: MIN_SPREAD_MINUTES
         value: "45"
-      - key: DUPLICATE_DHASH_THRESHOLD
+      - key: DUPLICATE_HASH_THRESHOLD
         value: "6"
       - key: BURST_WINDOW_SECONDS
         value: "60"
@@ -29,11 +31,11 @@ services:
         sync: false
       - key: MONGO_URI
         sync: false
-      - key: PROOF_CHANNEL_ID
+      - key: ADMIN_LOG_CHANNEL_ID
         sync: false
-      - key: PAYOUT_LOG_CHANNEL_ID
+      - key: TICKET_CATEGORY_ID
+        sync: false
+      - key: STAFF_ROLE_ID
         sync: false
       - key: TRACKED_CHANNEL_IDS
-        sync: false
-      - key: MOD_ROLE_ID
         sync: false

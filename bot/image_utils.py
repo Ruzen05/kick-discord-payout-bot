@@ -2,31 +2,47 @@ import asyncio
 import hashlib
 import io
 import re
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from PIL import Image, ImageOps, ImageStat
 import pytesseract
 
 
-def compute_image_hashes(image_bytes: bytes) -> Tuple[str, str]:
-    """Compute exact SHA-256 hex and 64-bit perceptual difference hash (dHash)."""
+def compute_image_hashes(image_bytes: bytes) -> Tuple[str, str, str]:
+    """
+    Compute exact SHA-256 hex, 64-bit difference hash (dHash), and 64-bit average hash (aHash).
+    """
     sha256 = hashlib.sha256(image_bytes).hexdigest()
 
     with Image.open(io.BytesIO(image_bytes)) as img:
-        img = ImageOps.exif_transpose(img).convert("L").resize((9, 8), Image.Resampling.BILINEAR)
-        get_pixels = getattr(img, "get_flattened_data", img.getdata)
-        pixels = list(get_pixels())
+        gray = ImageOps.exif_transpose(img).convert("L")
 
-    bits = 0
-    for row in range(8):
-        row_offset = row * 9
-        for col in range(8):
-            left = pixels[row_offset + col]
-            right = pixels[row_offset + col + 1]
-            bits = (bits << 1) | (1 if left > right else 0)
+        # dHash: 9x8 horizontal neighbor comparison
+        d_img = gray.resize((9, 8), Image.Resampling.BILINEAR)
+        get_d = getattr(d_img, "get_flattened_data", d_img.getdata)
+        d_pixels = list(get_d())
 
-    dhash = f"{bits:016x}"
-    return sha256, dhash
+        d_bits = 0
+        for row in range(8):
+            row_offset = row * 9
+            for col in range(8):
+                left = d_pixels[row_offset + col]
+                right = d_pixels[row_offset + col + 1]
+                d_bits = (d_bits << 1) | (1 if left > right else 0)
+        dhash = f"{d_bits:016x}"
+
+        # aHash: 8x8 mean comparison
+        a_img = gray.resize((8, 8), Image.Resampling.BILINEAR)
+        get_a = getattr(a_img, "get_flattened_data", a_img.getdata)
+        a_pixels = list(get_a())
+        avg = sum(a_pixels) / len(a_pixels)
+
+        a_bits = 0
+        for px in a_pixels:
+            a_bits = (a_bits << 1) | (1 if px >= avg else 0)
+        ahash = f"{a_bits:016x}"
+
+    return sha256, dhash, ahash
 
 
 def hamming_distance_hex(hex_a: str, hex_b: str) -> int:
@@ -39,8 +55,9 @@ def hamming_distance_hex(hex_a: str, hex_b: str) -> int:
 async def find_duplicate_proof(
     sha256: str,
     dhash: str,
+    ahash: str,
     proofs_collection: Any,
-    dhash_threshold: int = 6,
+    threshold: int = 6,
 ) -> Dict[str, Any]:
     exact = await proofs_collection.find_one({"sha256": sha256})
     if exact:
@@ -52,23 +69,36 @@ async def find_duplicate_proof(
         }
 
     closest = None
+    best_type = None
     min_dist = 65
     cursor = proofs_collection.find(
         {},
-        {"sha256": 1, "dhash": 1, "discordUserId": 1, "sessionId": 1, "messageId": 1, "createdAt": 1},
+        {
+            "sha256": 1,
+            "dhash": 1,
+            "ahash": 1,
+            "discordUserId": 1,
+            "sessionId": 1,
+            "channelId": 1,
+            "messageId": 1,
+            "createdAt": 1,
+        },
     )
     async for row in cursor:
-        dist = hamming_distance_hex(dhash, row.get("dhash", ""))
-        if dist <= dhash_threshold and dist < min_dist:
+        d_dist = hamming_distance_hex(dhash, row.get("dhash", ""))
+        a_dist = hamming_distance_hex(ahash, row.get("ahash", ""))
+        dist = min(d_dist, a_dist)
+        if dist <= threshold and dist < min_dist:
             min_dist = dist
             closest = row
+            best_type = "perceptual-dhash" if d_dist <= a_dist else "perceptual-ahash"
             if dist == 0:
                 break
 
     if closest:
         return {
             "duplicate": True,
-            "match_type": "perceptual-dhash",
+            "match_type": best_type or "perceptual-hash",
             "distance": min_dist,
             "existing": closest,
         }
@@ -95,7 +125,9 @@ def preprocess_for_ocr(image_bytes: bytes) -> Image.Image:
     return img
 
 
-def verify_ocr_requirements(text: str, kick_username: str, session_code: str) -> Dict[str, Any]:
+def verify_ocr_requirements(
+    text: str, kick_username: str, session_code: Optional[str] = None
+) -> Dict[str, Any]:
     normalized = re.sub(r"\s+", " ", text or "").strip()
     lower_text = normalized.lower()
     lower_kick = (kick_username or "").strip().lower()
@@ -103,13 +135,15 @@ def verify_ocr_requirements(text: str, kick_username: str, session_code: str) ->
 
     has_kick = bool(lower_kick) and (lower_kick in lower_text)
     has_watchtime = bool(re.search(r"!\s*watchtime", normalized, flags=re.IGNORECASE))
-    has_code = bool(lower_code) and (lower_code in lower_text)
+    code_required = bool(lower_code)
+    has_code = True if not code_required else (lower_code in lower_text)
 
     return {
         "passed": has_kick and has_watchtime and has_code,
         "has_kick_username": has_kick,
         "has_watchtime_cmd": has_watchtime,
         "has_session_code": has_code,
+        "code_required": code_required,
         "normalized_text": normalized,
     }
 

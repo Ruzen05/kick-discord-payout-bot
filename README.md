@@ -1,22 +1,21 @@
-# Kick Watchtime & Anti-Alt Discord Bot (Python)
+# Broker Alliance Bot
 
-High-concurrency Discord bot with live Kick WebSocket chat tracking (`kick_tracker.py`), strict 1-to-1-to-1 anti-alt locks, perceptual screenshot deduplication, OCR verification, and batched MongoDB telemetry designed for **400–500+ concurrent viewers** on a **zero-cost cloud stack** (Render Free Docker Web Service + MongoDB Atlas M0 + UptimeRobot `/health` ping).
-
-## Features
-- **Live Kick Chat Tracking (`kick_tracker.py`):** Starts `KickChatTracker` on bot startup (`setup_hook` / `on_ready`), monitors `KICK_CHANNEL_SLUG`, and flushes active `ViewerActivity` stats alongside cached Discord telemetry to MongoDB every 30 seconds and on graceful shutdown.
-- **Strict 1-to-1-to-1 Anti-Alt Locks:** Unique partial indexes across `discordUserId`, `kickUsernameLower`, and `payoutIdLower`. Any cross-account collision blocks the submission, flags both Discord IDs in `PAYOUT_LOG_CHANNEL_ID`, and marks both ineligible.
-- **Automated `!watchtime` Proof Verification (`PROOF_CHANNEL_ID`):**
-  - SHA-256 + 64-bit perceptual dHash (`Pillow`) deduplication across all users and dates.
-  - `pytesseract` OCR check verifying linked `kickUsername`, `!watchtime`, and active session code.
-  - Live `KickChatTracker` cross-check verifying `100+` messages, `>= 45` min `active_span_minutes`, and rapid-fire burst detection (auto-flagging bursts and `<100` tracked Kick messages in `PAYOUT_LOG_CHANNEL_ID`).
+Python `discord.py` bot (`,` command prefix, `message_content` intent) for live Kick chat tracking (`kick_tracker.py`), strict 1-to-1 anti-alt locks across Kick/UPI/Bank/Crypto, batched MongoDB persistence, and automated ticket screenshot payout verification (`₹50`).
 
 ## Commands
-- `!linkkick <username>` — Link Kick username (1-to-1 lock)
-- `!setpayout <payout_id>` — Link UPI / payout handle (1-to-1 lock)
-- `!mystats` (aliases: `!watchtime`, `!stats`, `!profile`) — Live Kick message count, active window in minutes, and eligibility status
-- `!sessioncode <code>` *(Mod/Admin)* — Start a new stream session & verification code
-- `!resetstream <new_code>` *(Mod/Admin)* — Save previous session summary, call `tracker.reset_session()`, and start the new stream session
-- `!payouts [sessionId]` *(Mod/Admin)* — Export verified payout claims CSV
-- `!markpaid <@user>` *(Mod/Admin)* — Mark verified claim as paid
-- `!unflag <@user>` *(Mod/Admin)* — Clear ineligible flag
-- `!unlink <@user> [kick|payout|all]` *(Mod/Admin)* — Reset account links
+- `,help [command]` — Show the Broker Alliance Bot help embed or per-command details
+- `,payways` — Private DM / ephemeral interactive menu to Add, Edit, or Remove UPI, Bank & Crypto (globally unique across all Discord users)
+- `,mykick <kick_username>` — Link your Kick username 1-to-1 (changes require admin `,unlinkkick @user`)
+- `,kk` — Top 10 registered members ranked by live Kick chat messages
+- `,kk <discord_username>` — Target user's Kick stats, active span, burst-spam flag status & payways (masked for non-staff)
+- `,newstream [secret_code]` *(Staff)* — Archive completed stream leaderboard/stats, reset counters, and optionally set a verification code
+- `,unlinkkick @user` *(Staff)* — Unlink a user's Kick username
+- `,unflag @user` *(Staff)* — Clear anti-alt/burst flag
+- `,exportpayouts [session_id]` *(Staff)* — Export verified payout claims as CSV
+
+## Automated Ticket Checker
+Any image uploaded in a channel under `TICKET_CATEGORY_ID` or named `ticket-*` automatically runs:
+1. Perceptual `dHash` + `aHash` + exact `SHA-256` deduplication across all historical proofs
+2. `pytesseract` OCR verification (`kick_username`, `!watchtime`, and active `,newstream` code if set)
+3. Live `KickChatTracker` check (`>= 100` messages, `>= 45` min active span, no rapid-fire macro burst)
+4. Replies in-ticket with a **Payout Verification Summary** embed (✅/❌ per check, `,kk` stats, and saved `,payways` for immediate `₹50` payout).

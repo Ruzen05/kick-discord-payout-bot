@@ -8,7 +8,15 @@ import aiohttp
 from PIL import Image
 from pymongo.errors import DuplicateKeyError
 
-from bot.anti_alt import link_kick_username, link_payout_id
+from bot.anti_alt import (
+    format_payways_summary,
+    link_kick_username,
+    normalize_bank,
+    normalize_crypto,
+    normalize_upi,
+    remove_payway,
+    save_payway,
+)
 from bot.config import BotConfig
 from bot.health_server import HealthServer
 from bot.image_utils import (
@@ -17,10 +25,15 @@ from bot.image_utils import (
     hamming_distance_hex,
     verify_ocr_requirements,
 )
-from bot.proof_verifier import detect_rapid_fire_burst, process_proof_submission
+from bot.proof_verifier import (
+    build_verification_summary_embed,
+    detect_rapid_fire_burst,
+    verify_ticket_screenshot,
+)
 from bot.session_service import SessionService
 from bot.telemetry_cache import TelemetryCache
 from kick_tracker import KickChatTracker
+from main import build_help_embed, is_ticket_channel
 
 
 class FakeCursor:
@@ -43,15 +56,44 @@ class FakeCollection:
     def __init__(self, unique_fields=()):
         self.docs = []
         self.unique_fields = unique_fields
-        self.fail_next_bulk = False
         self._id_seq = 1
+
+    def _get_nested(self, doc, dotted_key):
+        cur = doc
+        for part in dotted_key.split("."):
+            if not isinstance(cur, dict) or part not in cur:
+                return None
+            cur = cur[part]
+        return cur
+
+    def _set_nested(self, doc, dotted_key, value):
+        parts = dotted_key.split(".")
+        cur = doc
+        for part in parts[:-1]:
+            if part not in cur or not isinstance(cur[part], dict):
+                cur[part] = {}
+            cur = cur[part]
+        cur[parts[-1]] = value
+
+    def _unset_nested(self, doc, dotted_key):
+        parts = dotted_key.split(".")
+        cur = doc
+        for part in parts[:-1]:
+            if not isinstance(cur, dict) or part not in cur:
+                return
+            cur = cur[part]
+        cur.pop(parts[-1], None)
 
     def _matches(self, doc, filt):
         for k, v in filt.items():
             if isinstance(v, dict) and "$ne" in v:
-                if doc.get(k) == v["$ne"]:
+                if self._get_nested(doc, k) == v["$ne"]:
                     return False
-            elif doc.get(k) != v:
+            elif isinstance(v, dict) and "$type" in v:
+                val = self._get_nested(doc, k)
+                if v["$type"] == "string" and not isinstance(val, str):
+                    return False
+            elif self._get_nested(doc, k) != v:
                 return False
         return True
 
@@ -107,7 +149,9 @@ class FakeCollection:
             self._id_seq += 1
             self.docs.append(target)
         for k, v in update.get("$set", {}).items():
-            target[k] = v
+            self._set_nested(target, k, v)
+        for k in update.get("$unset", {}).keys():
+            self._unset_nested(target, k)
         for k, v in update.get("$addToSet", {}).items():
             arr = target.setdefault(k, [])
             if v not in arr:
@@ -118,16 +162,13 @@ class FakeCollection:
         for d in self.docs:
             if self._matches(d, filt):
                 for k, v in update.get("$set", {}).items():
-                    d[k] = v
+                    self._set_nested(d, k, v)
 
     async def find_one_and_update(self, filt, update, upsert=False, return_document=None):
         await self.update_one(filt, update, upsert=upsert)
         return await self.find_one(filt)
 
     async def bulk_write(self, ops, ordered=False):
-        if self.fail_next_bulk:
-            self.fail_next_bulk = False
-            raise RuntimeError("Simulated DB error")
         for op in ops:
             await self.update_one(op._filter, op._doc, upsert=op._upsert)
 
@@ -136,7 +177,7 @@ class FakeDB:
     def __init__(self):
         self.connected = True
         self.users = FakeCollection(
-            unique_fields=("discordUserId", "kickUsernameLower", "payoutIdLower")
+            unique_fields=("discordUserId", "kickUsernameLower", "upiLower", "bankKeyLower", "cryptoLower")
         )
         self.stream_sessions = FakeCollection(unique_fields=("sessionId",))
         self.kick_activity = FakeCollection(unique_fields=(("sessionId", "kickUsernameLower"),))
@@ -157,160 +198,164 @@ def make_test_image(width=120, height=80, invert=False, fmt="PNG") -> bytes:
     return buf.getvalue()
 
 
-class KickBotTests(unittest.IsolatedAsyncioTestCase):
+class BrokerAllianceBotTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.cfg = BotConfig(
             discord_token="test",
             db_uri="mongodb://localhost:27017/test",
-            kick_channel_slug="teststreamer",
-            proof_channel_id=1001,
-            payout_log_channel_id=1002,
+            kick_channel_slug="brokerstreamer",
+            admin_log_channel_id=1002,
+            ticket_category_id=5000,
+            command_prefix=",",
             min_messages=100,
             min_spread_minutes=45,
-            duplicate_dhash_threshold=6,
+            duplicate_hash_threshold=6,
             burst_window_seconds=60,
             burst_max_messages=25,
+            payout_amount_label="₹50",
         )
 
-    async def test_kick_tracker_parses_frames_and_flushes_every_30s(self):
-        db = FakeDB()
-        tracker = KickChatTracker("TestStreamer")
-        frame = json.dumps(
-            {
-                "channel": "chatrooms.1.v2",
-                "data": {
-                    "data": json.dumps({"sender": {"username": "KickViewer_1"}, "content": "hi"})
-                },
-            }
-        )
-        tracker._handle_raw_frame(frame)
-        tracker.viewers["kickviewer_1"].first_seen_ts = time.time() - (50 * 60)
-        tracker.viewers["kickviewer_1"].message_count = 105
+    def test_help_embed_and_ticket_channel_matching(self):
+        main_help = build_help_embed()
+        self.assertIn("Broker Alliance Bot", main_help.title)
+        self.assertIn(",payways", main_help.fields[0].value)
+        self.assertIn(",mykick", main_help.fields[0].value)
+        self.assertIn(",kk", main_help.fields[0].value)
 
-        cache = TelemetryCache(db=db, flush_interval_seconds=30)
-        await cache.record_discord_message("d_1", "user#1", "sess_1", timestamp_sec=1000.0)
-        res = await cache.flush_dirty(active_session_id="sess_1", tracker=tracker)
-        self.assertEqual(res["discord_flushed"], 1)
-        self.assertEqual(res["kick_flushed"], 1)
+        cmd_help = build_help_embed("payways")
+        self.assertIn(",payways", cmd_help.title)
 
-        stored_kick = await db.kick_activity.find_one(
-            {"sessionId": "sess_1", "kickUsernameLower": "kickviewer_1"}
-        )
-        self.assertIsNotNone(stored_kick)
-        self.assertEqual(stored_kick["messageCount"], 105)
-        self.assertGreaterEqual(stored_kick["activeSpanMinutes"], 49.0)
+        cat_chan = SimpleNamespace(id=1, name="claim-01", category_id=5000)
+        name_chan = SimpleNamespace(id=2, name="ticket-raju", category_id=9999)
+        general_chan = SimpleNamespace(id=3, name="general", category_id=9999)
+        self.assertTrue(is_ticket_channel(cat_chan, self.cfg))
+        self.assertTrue(is_ticket_channel(name_chan, self.cfg))
+        self.assertFalse(is_ticket_channel(general_chan, self.cfg))
 
-    async def test_resetstream_saves_summary_and_resets_tracker(self):
-        db = FakeDB()
-        tracker = KickChatTracker("teststreamer")
-        cache = TelemetryCache(db=db)
-        svc = SessionService(db=db)
-
-        s1 = await svc.start_new_session("CODE1", "admin_1")
-        v = tracker.get_stats("viewer_a")
-        tracker.viewers["viewer_a"] = v
-        v.first_seen_ts = time.time() - (50 * 60)
-        v.last_seen_ts = time.time()
-        v.message_count = 120
-
-        res = await svc.reset_stream(
-            new_code="CODE2",
-            admin_id="admin_1",
-            tracker=tracker,
-            telemetry_cache=cache,
-        )
-        self.assertIsNotNone(res["previous_summary"])
-        self.assertEqual(res["previous_summary"]["sessionId"], s1["sessionId"])
-        self.assertEqual(res["previous_summary"]["totalKickViewers"], 1)
-        self.assertEqual(res["previous_summary"]["eligibleKickViewers"], 1)
-        self.assertEqual(len(tracker.viewers), 0)
-        self.assertEqual(svc.get_active_session()["code"], "CODE2")
-
-    async def test_anti_alt_flags_both_discord_ids_on_conflict(self):
+    async def test_payways_global_uniqueness_and_masking(self):
         db = FakeDB()
         alerts = []
 
         async def alert_fn(payload):
             alerts.append(payload)
 
-        r1 = await link_kick_username("111", "a#1", "HeroKick", db.users, alert_fn=alert_fn)
-        self.assertTrue(r1["ok"])
-        p1 = await link_payout_id("111", "a#1", "hero@upi", db.users, alert_fn=alert_fn)
-        self.assertTrue(p1["ok"])
+        upi = normalize_upi("Raju@okaxis")
+        bank = normalize_bank("Raju Kumar", "1234567890", "hdfc0001234")
+        crypto = normalize_crypto("TRC20", "TAbcDef1234567890")
 
-        r2 = await link_kick_username("222", "b#2", "herokick", db.users, alert_fn=alert_fn)
-        self.assertFalse(r2["ok"])
-        self.assertEqual(r2["code"], "ALT_CONFLICT")
-        u1 = await db.users.find_one({"discordUserId": "111"})
-        u2 = await db.users.find_one({"discordUserId": "222"})
-        self.assertTrue(u1["ineligible"])
-        self.assertTrue(u2["ineligible"])
+        r1 = await save_payway("u1", "raju#1", "upi", upi["display"], upi["lower"], db.users, alert_fn=alert_fn)
+        r2 = await save_payway("u1", "raju#1", "bank", bank["display"], bank["lower"], db.users, alert_fn=alert_fn)
+        r3 = await save_payway("u1", "raju#1", "crypto", crypto["display"], crypto["lower"], db.users, alert_fn=alert_fn)
+        self.assertTrue(r1["ok"] and r2["ok"] and r3["ok"])
+
+        # Alt user tries same UPI (case-insensitive) -> rejected & alerted
+        dup_upi = normalize_upi("raju@OKAXIS")
+        alt_res = await save_payway(
+            "u2", "alt#2", "upi", dup_upi["display"], dup_upi["lower"], db.users, alert_fn=alert_fn
+        )
+        self.assertFalse(alt_res["ok"])
+        self.assertEqual(alt_res["code"], "ALT_CONFLICT")
         self.assertEqual(len(alerts), 1)
 
-    async def test_perceptual_dhash_and_ocr_verification(self):
+        u1_doc = await db.users.find_one({"discordUserId": "u1"})
+        masked_text = format_payways_summary(u1_doc, masked=True)
+        unmasked_text = format_payways_summary(u1_doc, masked=False)
+        self.assertNotIn("Raju@okaxis", masked_text)
+        self.assertIn("Raju@okaxis", unmasked_text)
+
+        await remove_payway("u1", "crypto", db.users)
+        u1_after = await db.users.find_one({"discordUserId": "u1"})
+        self.assertNotIn("crypto", u1_after.get("payways", {}))
+
+    async def test_mykick_lock_and_already_linked_notice(self):
         db = FakeDB()
-        png_bytes = make_test_image(invert=False, fmt="PNG")
-        jpg_bytes = make_test_image(invert=False, fmt="JPEG")
-        diff_bytes = make_test_image(invert=True, fmt="PNG")
+        alerts = []
+        r1 = await link_kick_username("u1", "u1#1", "BrokerFan", db.users, alert_fn=lambda p: self._async_append(alerts, p))
+        self.assertTrue(r1["ok"])
 
-        sha_p, dhash_p = compute_image_hashes(png_bytes)
-        sha_j, dhash_j = compute_image_hashes(jpg_bytes)
-        _, dhash_d = compute_image_hashes(diff_bytes)
+        # Changing Kick username without ,unlinkkick @user is blocked
+        r_change = await link_kick_username("u1", "u1#1", "OtherKick", db.users)
+        self.assertFalse(r_change["ok"])
+        self.assertEqual(r_change["code"], "ALREADY_LOCKED")
+        self.assertIn(",unlinkkick", r_change["message"])
 
-        self.assertNotEqual(sha_p, sha_j)
-        self.assertLessEqual(hamming_distance_hex(dhash_p, dhash_j), 4)
-        self.assertGreater(hamming_distance_hex(dhash_p, dhash_d), 10)
+        # Another Discord user trying same Kick username (different case) -> blocked & alerted
+        r_dup = await link_kick_username("u2", "u2#2", "brokerfan", db.users, alert_fn=lambda p: self._async_append(alerts, p))
+        self.assertFalse(r_dup["ok"])
+        self.assertEqual(len(alerts), 1)
 
-        await db.screenshot_proofs.insert_one(
-            {
-                "sha256": sha_p,
-                "dhash": dhash_p,
-                "discordUserId": "111",
-                "sessionId": "sess_1",
-            }
-        )
-        dup = await find_duplicate_proof(sha_j, dhash_j, db.screenshot_proofs, dhash_threshold=6)
-        self.assertTrue(dup["duplicate"])
-        self.assertEqual(dup["match_type"], "perceptual-dhash")
-
-        ocr_ok = verify_ocr_requirements("HeroKick: !watchtime CODE99", "herokick", "CODE99")
-        self.assertTrue(ocr_ok["passed"])
-
-    async def test_proof_verifier_checks_kick_activity_and_auto_flags_bursts(self):
+    async def test_newstream_archives_leaderboard_and_resets_tracker(self):
         db = FakeDB()
-        tracker = KickChatTracker("teststreamer")
+        tracker = KickChatTracker("brokerstreamer")
         cache = TelemetryCache(db=db)
         svc = SessionService(db=db)
-        active = await svc.start_new_session("LIVE55", "mod")
+        await svc.load_or_create_active_session()
 
-        await link_kick_username("u_ok", "ok#1", "GoodViewer", db.users)
-        await link_payout_id("u_ok", "ok#1", "good@upi", db.users)
+        await link_kick_username("u1", "u1#1", "TopViewer", db.users)
+        v = tracker.get_stats("TopViewer")
+        tracker.viewers["topviewer"] = v
+        v.first_seen_ts = time.time() - (50 * 60)
+        v.last_seen_ts = time.time()
+        v.message_count = 140
+
+        res = await svc.new_stream(
+            secret_code="DAY2CODE",
+            admin_id="staff_1",
+            tracker=tracker,
+            telemetry_cache=cache,
+        )
+        prev = res["previous_summary"]
+        self.assertEqual(prev["totalKickMessages"], 140)
+        self.assertEqual(prev["topLeaderboard"][0]["kickUsername"], "TopViewer")
+        self.assertEqual(len(tracker.viewers), 0)
+        self.assertEqual(svc.get_active_session()["code"], "DAY2CODE")
+
+    async def test_perceptual_ahash_dhash_and_ticket_verification_summary(self):
+        db = FakeDB()
+        tracker = KickChatTracker("brokerstreamer")
+        cache = TelemetryCache(db=db)
+        svc = SessionService(db=db)
+        session = await svc.start_new_session("ALLIANCE99", "staff_1")
+
+        # Verify aHash + dHash catches JPEG re-encode
+        png_bytes = make_test_image(invert=False, fmt="PNG")
+        jpg_bytes = make_test_image(invert=False, fmt="JPEG")
+        sha_p, d_p, a_p = compute_image_hashes(png_bytes)
+        sha_j, d_j, a_j = compute_image_hashes(jpg_bytes)
+        self.assertNotEqual(sha_p, sha_j)
+        self.assertLessEqual(min(hamming_distance_hex(d_p, d_j), hamming_distance_hex(a_p, a_j)), 4)
+
+        # Register user + UPI + live Kick stats
+        await link_kick_username("u_ok", "ok#1", "AllianceFan", db.users)
+        upi = normalize_upi("alliance@upi")
+        await save_payway("u_ok", "ok#1", "upi", upi["display"], upi["lower"], db.users)
+
         now = time.time()
-        v_ok = tracker.get_stats("GoodViewer")
-        tracker.viewers["goodviewer"] = v_ok
-        v_ok.first_seen_ts = now - (50 * 60)
+        v_ok = tracker.get_stats("AllianceFan")
+        tracker.viewers["alliancefan"] = v_ok
+        v_ok.first_seen_ts = now - (48 * 60)
         v_ok.last_seen_ts = now
-        v_ok.message_count = 110
-        v_ok.recent_timestamps = [now - i * 30 for i in range(110)]
+        v_ok.message_count = 112
+        v_ok.recent_timestamps = [now - i * 25 for i in range(112)]
 
         fake_ocr = SimpleNamespace(
-            extract_text=lambda _b: self._async_return("GoodViewer: !watchtime LIVE55")
+            extract_text=lambda _b: self._async_return("AllianceFan: !watchtime ALLIANCE99")
         )
         logged = []
-        flags = []
         fake_log = SimpleNamespace(
             log_eligible_payout=lambda **kw: self._async_append(logged, kw),
-            alert_suspicious_activity=lambda **kw: self._async_append(flags, kw),
-            alert_duplicate_screenshot=lambda **kw: self._async_append(flags, kw),
+            alert_suspicious_activity=lambda **kw: self._async_append(logged, kw),
+            alert_duplicate_screenshot=lambda **kw: self._async_append(logged, kw),
         )
 
-        res_ok = await process_proof_submission(
+        res = await verify_ticket_screenshot(
             discord_user_id="u_ok",
             discord_tag="ok#1",
-            message_id="m1",
-            message_url="https://discord.com/1",
-            image_bytes=make_test_image(),
-            active_session=active,
+            channel_id="5001",
+            message_id="9001",
+            message_url="https://discord.com/channels/1/5001/9001",
+            image_bytes=png_bytes,
+            active_session=session,
             tracker=tracker,
             telemetry_cache=cache,
             ocr_service=fake_ocr,
@@ -318,47 +363,38 @@ class KickBotTests(unittest.IsolatedAsyncioTestCase):
             db=db,
             config=self.cfg,
         )
-        self.assertTrue(res_ok["ok"])
-        self.assertEqual(len(logged), 1)
+        self.assertTrue(res["all_passed"])
+        embed = build_verification_summary_embed(res, "<@u_ok>", self.cfg)
+        self.assertEqual(embed.title, "Payout Verification Summary")
+        self.assertIn("₹50", embed.description)
+        self.assertIn("alliance@upi", embed.fields[2].value)
 
-        # Rapid-fire burst detection -> auto-flag & mark ineligible
-        await link_kick_username("u_bot", "bot#1", "BurstSpammer", db.users)
-        v_bot = tracker.get_stats("BurstSpammer")
-        tracker.viewers["burstspammer"] = v_bot
-        v_bot.first_seen_ts = now - (50 * 60)
-        v_bot.last_seen_ts = now
-        v_bot.message_count = 105
-        v_bot.recent_timestamps = [now - i * 0.5 for i in range(30)]  # 30 msgs in 15s!
-
-        fake_ocr_bot = SimpleNamespace(
-            extract_text=lambda _b: self._async_return("BurstSpammer: !watchtime LIVE55")
-        )
-        res_bot = await process_proof_submission(
-            discord_user_id="u_bot",
-            discord_tag="bot#1",
-            message_id="m2",
-            message_url="https://discord.com/2",
-            image_bytes=make_test_image(invert=True),
-            active_session=active,
+        # Re-uploading re-encoded JPEG in another ticket is flagged as duplicate
+        res_dup = await verify_ticket_screenshot(
+            discord_user_id="u_other",
+            discord_tag="other#2",
+            channel_id="5002",
+            message_id="9002",
+            message_url="https://discord.com/channels/1/5002/9002",
+            image_bytes=jpg_bytes,
+            active_session=session,
             tracker=tracker,
             telemetry_cache=cache,
-            ocr_service=fake_ocr_bot,
+            ocr_service=fake_ocr,
             payout_log_service=fake_log,
             db=db,
             config=self.cfg,
         )
-        self.assertFalse(res_bot["ok"])
-        self.assertTrue(any("rapid-fire" in r.lower() for r in res_bot["reasons"]))
-        bot_doc = await db.users.find_one({"discordUserId": "u_bot"})
-        self.assertTrue(bot_doc["ineligible"])
-        self.assertEqual(flags[-1]["flag_type"], "Rapid-Fire Burst")
+        self.assertFalse(res_dup["all_passed"])
+        self.assertFalse(res_dup["checks"]["unique_image"])
 
-        burst_check = detect_rapid_fire_burst([now - i * 1.0 for i in range(26)], 60, 25)
-        self.assertTrue(burst_check["is_burst"])
+        # Burst detection test
+        burst = detect_rapid_fire_burst([now - i * 0.5 for i in range(26)], 60, 25)
+        self.assertTrue(burst["is_burst"])
 
     async def test_health_server_port_8080(self):
         db = FakeDB()
-        tracker = KickChatTracker("teststreamer")
+        tracker = KickChatTracker("brokerstreamer")
         cache = TelemetryCache(db=db)
         svc = SessionService(db=db)
         srv = HealthServer(
@@ -376,7 +412,6 @@ class KickBotTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(resp.status, 200)
                     data = await resp.json()
                     self.assertEqual(data["status"], "ok")
-                    self.assertEqual(data["kickChannelSlug"], "teststreamer")
         finally:
             await srv.stop()
 

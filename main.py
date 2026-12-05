@@ -1,7 +1,6 @@
 import asyncio
 import csv
 import io
-import os
 import re
 import signal
 from typing import Optional
@@ -10,26 +9,65 @@ import aiohttp
 import discord
 from discord.ext import commands
 
-from bot.anti_alt import link_kick_username, link_payout_id
+from bot.anti_alt import (
+    format_payways_summary,
+    link_kick_username,
+)
 from bot.config import BotConfig, load_config
 from bot.db import Database
 from bot.health_server import HealthServer
 from bot.image_utils import OcrService
 from bot.payout_log import PayoutLogService
-from bot.proof_verifier import process_proof_submission
+from bot.payways_ui import (
+    PaywaysLauncherView,
+    PaywaysManagerView,
+    build_payways_embed,
+)
+from bot.proof_verifier import (
+    build_verification_summary_embed,
+    detect_rapid_fire_burst,
+    verify_ticket_screenshot,
+)
 from bot.session_service import SessionService
 from bot.telemetry_cache import TelemetryCache
 from kick_tracker import KickChatTracker
 
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
 
-
-def mask_payout_id(payout_id: Optional[str]) -> str:
-    if not payout_id:
-        return "Not set (`!setpayout <id>`)"
-    if len(payout_id) <= 6:
-        return "***"
-    return f"{payout_id[:3]}***{payout_id[-3:]}"
+COMMAND_HELP_DETAILS = {
+    "help": {
+        "usage": ",help [command]",
+        "description": "Displays the Broker Alliance Bot command guide or detailed usage for a specific command.",
+    },
+    "payways": {
+        "usage": ",payways",
+        "description": "Opens your private payment menu (DM or ephemeral button) to Add, Edit, or Remove UPI, Bank, and Crypto details. All payout handles are strictly unique across Discord accounts.",
+    },
+    "mykick": {
+        "usage": ",mykick <kick_username>",
+        "description": "Links your Kick username 1-to-1 with your Discord account. Duplicate Kick usernames across accounts are blocked. Once linked, changes require an admin to run `,unlinkkick @user`.",
+    },
+    "kk": {
+        "usage": ",kk [discord_username | @mention | user_id]",
+        "description": "With no arguments, shows the top 10 registered members ranked by live Kick chat message count. With a target user, shows their Kick username, message count, active chat span, burst-spam status, and registered payment details (masked for non-staff).",
+    },
+    "newstream": {
+        "usage": ",newstream [secret_code]",
+        "description": "Admin command: archives the completed stream leaderboard/stats, resets live Kick & Discord counters, and optionally sets a stream verification code.",
+    },
+    "unlinkkick": {
+        "usage": ",unlinkkick <@user | user_id>",
+        "description": "Admin command: unlinks a user's Kick username so they can bind a different Kick account.",
+    },
+    "unflag": {
+        "usage": ",unflag <@user | user_id>",
+        "description": "Admin command: clears an anti-alt or rapid-fire burst ineligible flag on a user.",
+    },
+    "exportpayouts": {
+        "usage": ",exportpayouts [session_id]",
+        "description": "Admin command: exports verified payout claims for the current or specified stream session as CSV.",
+    },
+}
 
 
 def extract_discord_id(arg: Optional[str]) -> Optional[str]:
@@ -39,13 +77,25 @@ def extract_discord_id(arg: Optional[str]) -> Optional[str]:
     return m.group(1) if m else None
 
 
-def is_mod_member(member: discord.abc.User, mod_role_id: int) -> bool:
+def is_staff_member(member: discord.abc.User, staff_role_id: int) -> bool:
     if not isinstance(member, discord.Member):
         return False
     perms = member.guild_permissions
     if perms.administrator or perms.manage_guild or perms.moderate_members:
         return True
-    if mod_role_id and any(role.id == mod_role_id for role in member.roles):
+    if staff_role_id and any(role.id == staff_role_id for role in member.roles):
+        return True
+    return False
+
+
+def is_ticket_channel(channel: discord.abc.GuildChannel, config: BotConfig) -> bool:
+    name = (getattr(channel, "name", "") or "").lower()
+    category_id = getattr(channel, "category_id", None) or 0
+    if config.ticket_category_id and category_id == config.ticket_category_id:
+        return True
+    if name.startswith("ticket-"):
+        return True
+    if config.proof_channel_id and channel.id == config.proof_channel_id:
         return True
     return False
 
@@ -73,11 +123,68 @@ async def download_attachment(url: str, max_bytes: int) -> bytes:
             return data
 
 
-class KickPayoutBot(commands.Bot):
+def build_help_embed(command_name: Optional[str] = None) -> discord.Embed:
+    if command_name:
+        key = command_name.strip().lstrip(",").lower()
+        info = COMMAND_HELP_DETAILS.get(key)
+        if not info:
+            return discord.Embed(
+                title="Broker Alliance Bot — Help",
+                description=f"No help entry found for `{command_name}`. Run `,help` to view all commands.",
+                color=discord.Color.red(),
+            )
+        embed = discord.Embed(
+            title=f"Broker Alliance Bot — ,{key}",
+            description=info["description"],
+            color=discord.Color.blurple(),
+        )
+        embed.add_field(name="Usage", value=f"`{info['usage']}`", inline=False)
+        return embed
+
+    embed = discord.Embed(
+        title="Broker Alliance Bot — Help",
+        description=(
+            "Official Kick watchtime, anti-alt, and payout verification bot.\n"
+            "Use `,help <command>` for detailed info on any command."
+        ),
+        color=discord.Color.blurple(),
+    )
+    embed.add_field(
+        name="Public Commands",
+        value=(
+            "**`,help [command]`** — Show this help menu or command details\n"
+            "**`,payways`** — Manage your UPI, Bank & Crypto payout details privately\n"
+            "**`,mykick <kick_username>`** — Link your Kick username 1-to-1 to your Discord\n"
+            "**`,kk`** — Top 10 registered viewers ranked by live Kick messages\n"
+            "**`,kk <discord_username>`** — View a member's Kick stats, burst status & payways"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Ticket Payout Verification",
+        value=(
+            "Upload your `!watchtime` Kick chat screenshot inside your `ticket-*` channel. "
+            "The bot verifies image uniqueness, OCR (`kick_username`, `!watchtime`, stream code), "
+            "`100+` Kick messages, `>= 45m` active span, and anti-burst checks."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Staff / Admin Commands",
+        value=(
+            "`,newstream [secret_code]` • `,unlinkkick @user` • `,unflag @user` • `,exportpayouts`"
+        ),
+        inline=False,
+    )
+    return embed
+
+
+class BrokerAllianceBot(commands.Bot):
     def __init__(self, config: BotConfig):
         intents = discord.Intents.default()
         intents.message_content = True
         intents.guilds = True
+        intents.members = True
         intents.messages = True
 
         super().__init__(
@@ -95,7 +202,7 @@ class KickPayoutBot(commands.Bot):
             watch_gap_cap_minutes=config.watch_gap_cap_minutes,
         )
         self.ocr_service = OcrService(concurrency=1)
-        self.payout_log = PayoutLogService(self, config.payout_log_channel_id)
+        self.payout_log = PayoutLogService(self, config.admin_log_channel_id)
         self.health_server = HealthServer(
             port=config.port,
             db=self.db,
@@ -108,23 +215,19 @@ class KickPayoutBot(commands.Bot):
 
     async def setup_hook(self) -> None:
         await self.db.connect()
-        print("[DB] Connected to MongoDB and ensured indexes.")
+        print("[DB] Connected to MongoDB and ensured unique indexes.")
 
-        active_session = await self.session_service.load_active_session()
-        if active_session:
-            warmed = await self.telemetry_cache.warm_for_session(
-                active_session["sessionId"], tracker=self.tracker
-            )
-            print(
-                f"[Session] Resumed {active_session['sessionId']} "
-                f"(warmed {warmed['discord_users']} Discord, {warmed['kick_viewers']} Kick viewers)"
-            )
-        else:
-            print("[Session] No active session yet (waiting for !sessioncode or !resetstream).")
+        active_session = await self.session_service.load_or_create_active_session()
+        warmed = await self.telemetry_cache.warm_for_session(
+            active_session["sessionId"], tracker=self.tracker
+        )
+        print(
+            f"[Session] Active stream session {active_session['sessionId']} "
+            f"(warmed {warmed['discord_users']} Discord, {warmed['kick_viewers']} Kick viewers)"
+        )
 
-        # Start KickChatTracker + 30s batched DB flusher + HTTP /health server
         self.tracker.start()
-        print(f"[KickTracker] Started live chat tracker for channel '{self.cfg.kick_channel_slug}'.")
+        print(f"[KickTracker] Live tracker started for '{self.cfg.kick_channel_slug}'.")
 
         self.telemetry_cache.start_auto_flush(
             get_session_id=self.session_service.get_active_session_id,
@@ -134,15 +237,14 @@ class KickPayoutBot(commands.Bot):
         print(f"[HTTP] Health check server listening on port {bound_port} (/health)")
 
     async def on_ready(self) -> None:
-        # Ensure KickChatTracker stays alive after reconnects
         self.tracker.start()
-        print(f"[Discord] Logged in as {self.user} (ID: {self.user.id})")
+        print(f"[Discord] Broker Alliance Bot logged in as {self.user} (ID: {self.user.id})")
 
     async def close(self) -> None:
         if self._shutting_down:
             return
         self._shutting_down = True
-        print("[Shutdown] Flushing dirty telemetry and closing services...")
+        print("[Shutdown] Flushing telemetry cache and stopping services...")
 
         try:
             res = await self.telemetry_cache.shutdown(
@@ -154,27 +256,22 @@ class KickPayoutBot(commands.Bot):
                 f"{res['kick_flushed']} Kick activity records."
             )
         except Exception as exc:
-            print(f"[Shutdown] Error flushing cache: {exc}")
+            print(f"[Shutdown] Flush error: {exc}")
 
-        try:
-            await self.tracker.stop()
-        except Exception:
-            pass
-        try:
-            await self.health_server.stop()
-        except Exception:
-            pass
-        try:
-            await self.db.close()
-        except Exception:
-            pass
+        for closer in (self.tracker.stop, self.health_server.stop, self.db.close):
+            try:
+                await closer()
+            except Exception:
+                pass
 
         await super().close()
 
     def _is_tracked_discord_channel(self, message: discord.Message) -> bool:
         if not message.guild:
             return False
-        if message.channel.id in (self.cfg.proof_channel_id, self.cfg.payout_log_channel_id):
+        if message.channel.id == self.cfg.admin_log_channel_id:
+            return False
+        if is_ticket_channel(message.channel, self.cfg):
             return False
         if self.cfg.tracked_channel_ids:
             return message.channel.id in self.cfg.tracked_channel_ids
@@ -184,44 +281,47 @@ class KickPayoutBot(commands.Bot):
         if message.author.bot or not message.guild:
             return
 
-        # 1. Automated proof verification in PROOF_CHANNEL_ID
-        if message.channel.id == self.cfg.proof_channel_id:
-            attachment = find_image_attachment(message.attachments)
-            if not attachment:
-                return
-            try:
-                image_bytes = await download_attachment(attachment.url, self.cfg.max_image_bytes)
-                result = await process_proof_submission(
-                    discord_user_id=str(message.author.id),
-                    discord_tag=str(message.author),
-                    message_id=str(message.id),
-                    message_url=message.jump_url,
-                    image_bytes=image_bytes,
-                    active_session=self.session_service.get_active_session(),
-                    tracker=self.tracker,
-                    telemetry_cache=self.telemetry_cache,
-                    ocr_service=self.ocr_service,
-                    payout_log_service=self.payout_log,
-                    db=self.db,
-                    config=self.cfg,
-                )
-                if result["ok"]:
-                    await message.add_reaction("✅")
-                else:
-                    reasons_text = "\n".join(f"- {r}" for r in result["reasons"])
-                    await message.reply(f"Verification failed:\n{reasons_text}")
-            except Exception as exc:
-                print(f"[ProofHandler] Error verifying proof: {exc}")
-                await message.reply(f"Could not process screenshot: {exc}")
-            return
-
-        # 2. Process bot commands
+        # Process commands first (even inside tickets, e.g. ,kk or ,payways)
         ctx = await self.get_context(message)
         if ctx.valid:
             await self.invoke(ctx)
             return
 
-        # 3. Track passive Discord chat activity in memory
+        # Automated screenshot checker inside ticket channels
+        if is_ticket_channel(message.channel, self.cfg):
+            attachment = find_image_attachment(message.attachments)
+            if attachment:
+                try:
+                    image_bytes = await download_attachment(
+                        attachment.url, self.cfg.max_image_bytes
+                    )
+                    result = await verify_ticket_screenshot(
+                        discord_user_id=str(message.author.id),
+                        discord_tag=str(message.author),
+                        channel_id=str(message.channel.id),
+                        message_id=str(message.id),
+                        message_url=message.jump_url,
+                        image_bytes=image_bytes,
+                        active_session=self.session_service.get_active_session(),
+                        tracker=self.tracker,
+                        telemetry_cache=self.telemetry_cache,
+                        ocr_service=self.ocr_service,
+                        payout_log_service=self.payout_log,
+                        db=self.db,
+                        config=self.cfg,
+                    )
+                    embed = build_verification_summary_embed(
+                        result=result,
+                        member_mention=message.author.mention,
+                        config=self.cfg,
+                    )
+                    await message.reply(embed=embed)
+                except Exception as exc:
+                    print(f"[TicketVerifier] Error verifying screenshot: {exc}")
+                    await message.reply(f"Could not verify screenshot: {exc}")
+            return
+
+        # Passive Discord chat activity counter
         active_session_id = self.session_service.get_active_session_id()
         if active_session_id and self._is_tracked_discord_channel(message):
             await self.telemetry_cache.record_discord_message(
@@ -232,12 +332,80 @@ class KickPayoutBot(commands.Bot):
             )
 
 
-def register_commands(bot: KickPayoutBot) -> None:
-    @bot.command(name="linkkick", aliases=["link", "kick"])
-    async def cmd_linkkick(ctx: commands.Context, kick_username: Optional[str] = None):
+async def resolve_target_user(
+    ctx: commands.Context, raw_target: str, users_col
+) -> tuple[Optional[str], Optional[discord.Member], Optional[dict]]:
+    uid = extract_discord_id(raw_target)
+    member = None
+
+    if uid and ctx.guild:
+        member = ctx.guild.get_member(int(uid))
+    elif ctx.guild:
+        cleaned = raw_target.strip().lstrip("@")
+        member = ctx.guild.get_member_named(cleaned)
+        if member is None:
+            lowered = cleaned.lower()
+            for m in ctx.guild.members:
+                if m.name.lower() == lowered or m.display_name.lower() == lowered:
+                    member = m
+                    break
+        if member:
+            uid = str(member.id)
+
+    user_doc = None
+    if uid:
+        user_doc = await users_col.find_one({"discordUserId": uid})
+    else:
+        lowered = raw_target.strip().lstrip("@").lower()
+        user_doc = await users_col.find_one(
+            {"$or": [{"kickUsernameLower": lowered}, {"discordTag": raw_target.strip()}]}
+        )
+        if user_doc:
+            uid = user_doc["discordUserId"]
+            if ctx.guild:
+                member = ctx.guild.get_member(int(uid))
+
+    return uid, member, user_doc
+
+
+def register_commands(bot: BrokerAllianceBot) -> None:
+    @bot.command(name="help")
+    async def cmd_help(ctx: commands.Context, command_name: Optional[str] = None):
+        await ctx.reply(embed=build_help_embed(command_name))
+
+    @bot.command(name="payways")
+    async def cmd_payways(ctx: commands.Context):
+        uid = str(ctx.author.id)
+        user_doc = await bot.db.users.find_one({"discordUserId": uid})
+        embed = build_payways_embed(user_doc, str(ctx.author))
+        dm_view = PaywaysManagerView(
+            owner_id=ctx.author.id,
+            db=bot.db,
+            telemetry_cache=bot.telemetry_cache,
+            alert_fn=bot.payout_log.alert_anti_alt_conflict,
+            ephemeral_mode=False,
+        )
+        try:
+            await ctx.author.send(embed=embed, view=dm_view)
+            await ctx.reply("Sent your private `,payways` manager to your DMs.")
+        except discord.Forbidden:
+            launcher = PaywaysLauncherView(
+                owner_id=ctx.author.id,
+                db=bot.db,
+                telemetry_cache=bot.telemetry_cache,
+                alert_fn=bot.payout_log.alert_anti_alt_conflict,
+            )
+            await ctx.reply(
+                "Your DMs are closed. Click below to open your payment methods privately (ephemeral):",
+                view=launcher,
+            )
+
+    @bot.command(name="mykick")
+    async def cmd_mykick(ctx: commands.Context, kick_username: Optional[str] = None):
         if not kick_username:
-            await ctx.reply(f"Usage: `{bot.cfg.command_prefix}linkkick <kick_username>`")
+            await ctx.reply("Usage: `,mykick <kick_username>`")
             return
+
         res = await link_kick_username(
             discord_user_id=str(ctx.author.id),
             discord_tag=str(ctx.author),
@@ -248,159 +416,208 @@ def register_commands(bot: KickPayoutBot) -> None:
         )
         if res["ok"]:
             msg = (
-                f"Your Discord is already linked to Kick user `{res['kick_username']}`."
+                f"Your Kick username is already linked to `{res['kick_username']}`. "
+                "Changes require admin approval (`,unlinkkick @user`)."
                 if res.get("already_linked")
-                else f"Linked your Discord to Kick user `{res['kick_username']}` (1-to-1 lock active)."
+                else f"Linked your Discord account 1-to-1 to Kick username `{res['kick_username']}`."
             )
             await ctx.reply(msg)
         else:
             await ctx.reply(res["message"])
 
-    @bot.command(name="setpayout", aliases=["payout", "upi", "linkpayout"])
-    async def cmd_setpayout(ctx: commands.Context, payout_id: Optional[str] = None):
-        if not payout_id:
-            await ctx.reply(f"Usage: `{bot.cfg.command_prefix}setpayout <upi_or_payout_id>`")
+    @bot.command(name="kk")
+    async def cmd_kk(ctx: commands.Context, *, target: Optional[str] = None):
+        if not target:
+            # Top 10 registered members ranked by live Kick chat message count
+            rows = []
+            cursor = bot.db.users.find(
+                {"kickUsernameLower": {"$type": "string"}},
+                {"discordUserId": 1, "kickUsername": 1, "kickUsernameLower": 1},
+            )
+            async for doc in cursor:
+                stats = bot.tracker.get_stats(doc["kickUsernameLower"])
+                rows.append(
+                    (
+                        stats.message_count,
+                        stats.active_span_minutes,
+                        doc["discordUserId"],
+                        doc["kickUsername"],
+                    )
+                )
+
+            rows.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            top_10 = rows[:10]
+
+            embed = discord.Embed(
+                title=f"Live Kick Leaderboard — Top 10 ({bot.cfg.kick_channel_slug})",
+                color=discord.Color.green(),
+            )
+            if not top_10:
+                embed.description = "No registered Kick members tracked in the current session yet."
+            else:
+                lines = [
+                    f"**#{idx}** <@{uid}> (`{kname}`) — **{msgs}** msgs (`{span:.1f}m` span)"
+                    for idx, (msgs, span, uid, kname) in enumerate(top_10, start=1)
+                ]
+                embed.description = "\n".join(lines)
+
+            active = bot.session_service.get_active_session()
+            if active:
+                embed.set_footer(text=f"Session: {active['sessionId']}")
+            await ctx.reply(embed=embed)
             return
-        res = await link_payout_id(
-            discord_user_id=str(ctx.author.id),
-            discord_tag=str(ctx.author),
-            raw_payout_id=payout_id,
-            users_col=bot.db.users,
-            telemetry_cache=bot.telemetry_cache,
-            alert_fn=bot.payout_log.alert_anti_alt_conflict,
-        )
-        if res["ok"]:
-            masked = mask_payout_id(res["payout_id"])
-            msg = (
-                f"Your payout ID is already locked to `{masked}`."
-                if res.get("already_linked")
-                else f"Locked your payout ID (`{masked}`)."
-            )
-            await ctx.reply(msg)
-        else:
-            await ctx.reply(res["message"])
 
-    @bot.command(name="mystats", aliases=["watchtime", "stats", "profile", "me"])
-    async def cmd_mystats(ctx: commands.Context):
-        uid = str(ctx.author.id)
-        user_doc = await bot.db.users.find_one({"discordUserId": uid})
-        active_session = bot.session_service.get_active_session()
+        uid, member, user_doc = await resolve_target_user(ctx, target, bot.db.users)
+        if not uid and not user_doc:
+            await ctx.reply(f"Could not find member `{target}`.")
+            return
 
         kick_username = user_doc.get("kickUsername") if user_doc else None
-        payout_id = user_doc.get("payoutId") if user_doc else None
-        ineligible = bool(user_doc.get("ineligible")) if user_doc else False
-        ineligible_reason = user_doc.get("ineligibleReason") if user_doc else None
-
         if kick_username:
-            kick_stats = bot.tracker.get_stats(kick_username)
-            kick_msgs = kick_stats.message_count
-            kick_span = kick_stats.active_span_minutes
+            stats = bot.tracker.get_stats(kick_username)
+            msg_count = stats.message_count
+            span_min = stats.active_span_minutes
+            burst = detect_rapid_fire_burst(
+                stats.recent_timestamps,
+                window_seconds=bot.cfg.burst_window_seconds,
+                max_messages=bot.cfg.burst_max_messages,
+            )
         else:
-            kick_msgs = 0
-            kick_span = 0.0
+            msg_count = 0
+            span_min = 0.0
+            burst = {"is_burst": False, "reason": None}
 
-        meets_msg = kick_msgs >= bot.cfg.min_messages
-        meets_span = kick_span >= bot.cfg.min_spread_minutes
-
+        ineligible = bool(user_doc.get("ineligible")) if user_doc else False
         if ineligible:
-            eligibility_str = f"Ineligible ({ineligible_reason or 'Flagged'})"
-        elif not kick_username:
-            eligibility_str = f"Not eligible yet (link Kick via `{bot.cfg.command_prefix}linkkick <username>`)"
-        elif meets_msg and meets_span:
-            eligibility_str = "Eligible for `!watchtime` screenshot verification"
+            burst_status = f"Flagged ({user_doc.get('ineligibleReason') or 'Ineligible'})"
+        elif burst["is_burst"]:
+            burst_status = f"Burst Detected ({burst['reason']})"
         else:
-            missing_parts = []
-            if not meets_msg:
-                missing_parts.append(f"{bot.cfg.min_messages - kick_msgs} more Kick messages")
-            if not meets_span:
-                missing_parts.append(
-                    f"{max(0.0, bot.cfg.min_spread_minutes - kick_span):.1f}m more active span"
-                )
-            eligibility_str = f"In progress (need {', '.join(missing_parts)})"
+            burst_status = "Clean (No burst spam)"
 
-        discord_stats = await bot.telemetry_cache.get_discord_session_stats(
-            uid, active_session["sessionId"] if active_session else None
+        caller_is_staff = is_staff_member(ctx.author, bot.cfg.staff_role_id)
+        payways_text = format_payways_summary(user_doc, masked=not caller_is_staff)
+
+        display_name = str(member) if member else (user_doc.get("discordTag") if user_doc else uid)
+        embed = discord.Embed(
+            title=f"Member Kick Stats — {display_name}",
+            color=discord.Color.red() if (ineligible or burst["is_burst"]) else discord.Color.blurple(),
         )
-
-        lines = [
-            f"**Linked Kick Account:** {f'`{kick_username}`' if kick_username else f'Not linked (`{bot.cfg.command_prefix}linkkick <name>`)'}",
-            f"**Payout ID:** {mask_payout_id(payout_id)}",
-            f"**Live Kick Messages (`{bot.cfg.kick_channel_slug}`):** {kick_msgs} / {bot.cfg.min_messages}",
-            f"**Live Kick Active Window:** {kick_span:.1f}m / {bot.cfg.min_spread_minutes}m",
-            f"**Discord Session Messages:** {discord_stats['message_count']} ({discord_stats['watch_minutes']}m)",
-            f"**Eligibility Status:** {eligibility_str}",
-        ]
-        if active_session:
-            lines.append(f"**Active Stream Session:** `{active_session['sessionId']}`")
-        else:
-            lines.append("**Active Stream Session:** None (waiting for mod `!sessioncode` / `!resetstream`)")
-
-        await ctx.reply("\n".join(lines))
-
-    @bot.command(name="sessioncode")
-    async def cmd_sessioncode(ctx: commands.Context, code: Optional[str] = None):
-        if not is_mod_member(ctx.author, bot.cfg.mod_role_id):
-            await ctx.reply("Only moderators/admins can set the stream session code.")
-            return
-        if not code:
-            await ctx.reply(f"Usage: `{bot.cfg.command_prefix}sessioncode <code>`")
-            return
-        session = await bot.session_service.start_new_session(
-            code=code, started_by=str(ctx.author.id)
+        embed.add_field(
+            name="Linked Kick",
+            value=f"`{kick_username}`" if kick_username else "Not linked (`,mykick <name>`)",
+            inline=True,
         )
-        await ctx.reply(
-            f"Active stream session started!\n"
-            f"**Session ID:** `{session['sessionId']}`\n"
-            f"**Code:** `{session['code']}`"
+        embed.add_field(name="Kick Messages", value=str(msg_count), inline=True)
+        embed.add_field(name="Active Chat Span", value=f"{span_min:.1f}m", inline=True)
+        embed.add_field(name="Burst / Flag Status", value=burst_status, inline=False)
+        embed.add_field(
+            name="Registered Payways" + ("" if caller_is_staff else " (Masked)"),
+            value=payways_text,
+            inline=False,
         )
+        await ctx.reply(embed=embed)
 
-    @bot.command(name="resetstream")
-    async def cmd_resetstream(ctx: commands.Context, code: Optional[str] = None):
-        if not is_mod_member(ctx.author, bot.cfg.mod_role_id):
-            await ctx.reply("Only moderators/admins can run `!resetstream`.")
-            return
-        if not code:
-            await ctx.reply(f"Usage: `{bot.cfg.command_prefix}resetstream <new_code>`")
+    @bot.command(name="newstream", aliases=["resetstream", "sessioncode"])
+    async def cmd_newstream(ctx: commands.Context, secret_code: Optional[str] = None):
+        if not is_staff_member(ctx.author, bot.cfg.staff_role_id):
+            await ctx.reply("Only staff/admins can start a new stream session.")
             return
 
-        result = await bot.session_service.reset_stream(
-            new_code=code,
+        res = await bot.session_service.new_stream(
+            secret_code=secret_code,
             admin_id=str(ctx.author.id),
             tracker=bot.tracker,
             telemetry_cache=bot.telemetry_cache,
             min_messages=bot.cfg.min_messages,
             min_spread_minutes=bot.cfg.min_spread_minutes,
         )
-        prev = result["previous_summary"]
-        new_sess = result["new_session"]
+        prev = res["previous_summary"]
+        new_sess = res["new_session"]
 
-        parts = []
+        lines = []
         if prev:
-            parts.append(
-                f"**Previous Session Archived:** `{prev['sessionId']}` "
+            lines.append(
+                f"**Archived Previous Stream:** `{prev['sessionId']}` "
                 f"(Kick viewers: {prev['totalKickViewers']}, Kick msgs: {prev['totalKickMessages']}, "
-                f"Eligible Kick viewers: {prev['eligibleKickViewers']}, Verified claims: {prev['totalVerifiedClaims']})"
+                f"Eligible: {prev['eligibleKickViewers']}, Claims: {prev['totalVerifiedClaims']})"
             )
-        parts.append(
-            f"**New Stream Session Started:** `{new_sess['sessionId']}`\n"
-            f"**New Verification Code:** `{new_sess['code']}`\n"
-            f"Live `KickChatTracker` counters have been reset."
+        lines.append(f"**New Stream Session:** `{new_sess['sessionId']}`")
+        lines.append(
+            f"**Secret Verification Code:** `{new_sess['code']}`"
+            if new_sess.get("code")
+            else "**Secret Verification Code:** None (optional)"
         )
-        await ctx.reply("\n".join(parts))
+        lines.append("Live `KickChatTracker` counters reset for the new day.")
 
-    @bot.command(name="payouts", aliases=["exportpayouts"])
-    async def cmd_payouts(ctx: commands.Context, session_id: Optional[str] = None):
-        if not is_mod_member(ctx.author, bot.cfg.mod_role_id):
-            await ctx.reply("Only moderators/admins can export payouts.")
+        await bot.payout_log.log_admin_action(
+            title="New Stream Session Started",
+            description=f"Triggered by <@{ctx.author.id}>\n" + "\n".join(lines),
+        )
+        await ctx.reply("\n".join(lines))
+
+    @bot.command(name="unlinkkick", aliases=["unlink"])
+    async def cmd_unlinkkick(ctx: commands.Context, target: Optional[str] = None):
+        if not is_staff_member(ctx.author, bot.cfg.staff_role_id):
+            await ctx.reply("Only staff/admins can run `,unlinkkick`.")
+            return
+        target_id = extract_discord_id(target)
+        if not target_id:
+            await ctx.reply("Usage: `,unlinkkick <@user | user_id>`")
+            return
+
+        res = await bot.db.users.update_one(
+            {"discordUserId": target_id},
+            {"$set": {"kickUsername": None}, "$unset": {"kickUsernameLower": ""}},
+        )
+        bot.telemetry_cache.sync_identity(target_id, kick_username=None)
+        if res.matched_count:
+            await bot.payout_log.log_admin_action(
+                title="Kick Username Unlinked",
+                description=f"Staff <@{ctx.author.id}> unlinked Kick account for <@{target_id}> (`{target_id}`).",
+            )
+            await ctx.reply(f"Unlinked Kick username for <@{target_id}>. They can now run `,mykick` again.")
+        else:
+            await ctx.reply(f"No user record found for `{target_id}`.")
+
+    @bot.command(name="unflag")
+    async def cmd_unflag(ctx: commands.Context, target: Optional[str] = None):
+        if not is_staff_member(ctx.author, bot.cfg.staff_role_id):
+            await ctx.reply("Only staff/admins can run `,unflag`.")
+            return
+        target_id = extract_discord_id(target)
+        if not target_id:
+            await ctx.reply("Usage: `,unflag <@user | user_id>`")
+            return
+        res = await bot.db.users.update_one(
+            {"discordUserId": target_id},
+            {"$set": {"ineligible": False, "ineligibleReason": None, "flaggedAt": None}},
+        )
+        bot.telemetry_cache.sync_identity(target_id, ineligible=False, ineligible_reason=None)
+        await ctx.reply(
+            f"Cleared flag for <@{target_id}>."
+            if res.matched_count
+            else f"No record found for `{target_id}`."
+        )
+
+    @bot.command(name="exportpayouts", aliases=["payouts"])
+    async def cmd_exportpayouts(ctx: commands.Context, session_id: Optional[str] = None):
+        if not is_staff_member(ctx.author, bot.cfg.staff_role_id):
+            await ctx.reply("Only staff/admins can export payouts.")
             return
         target_sid = session_id or bot.session_service.get_active_session_id()
         if not target_sid:
-            await ctx.reply("No active session and no session ID provided.")
+            await ctx.reply("No active session found.")
             return
 
-        claims = [c async for c in bot.db.payout_claims.find({"sessionId": target_sid}).sort("verifiedAt", 1)]
+        claims = [
+            c
+            async for c in bot.db.payout_claims.find({"sessionId": target_sid}).sort(
+                "verifiedAt", 1
+            )
+        ]
         if not claims:
-            await ctx.reply(f"No verified payout claims found for session `{target_sid}`.")
+            await ctx.reply(f"No verified payout claims found for `{target_sid}`.")
             return
 
         buf = io.StringIO()
@@ -412,8 +629,6 @@ def register_commands(bot: KickPayoutBot) -> None:
                 "payoutId",
                 "kickMessageCount",
                 "kickActiveSpanMinutes",
-                "discordMessageCount",
-                "paid",
                 "verifiedAt",
             ]
         )
@@ -425,8 +640,6 @@ def register_commands(bot: KickPayoutBot) -> None:
                     c.get("payoutId") or "",
                     c.get("kickMessageCount", 0),
                     c.get("kickActiveSpanMinutes", 0),
-                    c.get("discordMessageCount", 0),
-                    c.get("paid", False),
                     c["verifiedAt"].isoformat() if c.get("verifiedAt") else "",
                 ]
             )
@@ -437,93 +650,10 @@ def register_commands(bot: KickPayoutBot) -> None:
         )
         await ctx.reply(f"Verified claims for `{target_sid}`: **{len(claims)}**", file=file)
 
-    @bot.command(name="markpaid")
-    async def cmd_markpaid(ctx: commands.Context, target: Optional[str] = None):
-        if not is_mod_member(ctx.author, bot.cfg.mod_role_id):
-            await ctx.reply("Only moderators/admins can mark payouts as paid.")
-            return
-        target_id = extract_discord_id(target)
-        sid = bot.session_service.get_active_session_id()
-        if not target_id or not sid:
-            await ctx.reply(f"Usage: `{bot.cfg.command_prefix}markpaid <@user|discordId>` (requires active session)")
-            return
-        updated = await bot.db.payout_claims.find_one_and_update(
-            {"sessionId": sid, "discordUserId": target_id},
-            {"$set": {"paid": True}},
-        )
-        if not updated:
-            await ctx.reply(f"No verified claim found for <@{target_id}> in `{sid}`.")
-            return
-        await ctx.reply(f"Marked <@{target_id}> (`{updated.get('payoutId') or 'N/A'}`) as paid.")
-
-    @bot.command(name="unflag")
-    async def cmd_unflag(ctx: commands.Context, target: Optional[str] = None):
-        if not is_mod_member(ctx.author, bot.cfg.mod_role_id):
-            await ctx.reply("Only moderators/admins can unflag accounts.")
-            return
-        target_id = extract_discord_id(target)
-        if not target_id:
-            await ctx.reply(f"Usage: `{bot.cfg.command_prefix}unflag <@user|discordId>`")
-            return
-        res = await bot.db.users.update_one(
-            {"discordUserId": target_id},
-            {"$set": {"ineligible": False, "ineligibleReason": None, "flaggedAt": None}},
-        )
-        bot.telemetry_cache.sync_identity(target_id, ineligible=False, ineligible_reason=None)
-        if res.matched_count:
-            await ctx.reply(f"Cleared ineligible flag for <@{target_id}>.")
-        else:
-            await ctx.reply(f"No record found for `{target_id}`.")
-
-    @bot.command(name="unlink")
-    async def cmd_unlink(ctx: commands.Context, target: Optional[str] = None, mode: str = "all"):
-        if not is_mod_member(ctx.author, bot.cfg.mod_role_id):
-            await ctx.reply("Only moderators/admins can unlink accounts.")
-            return
-        target_id = extract_discord_id(target)
-        mode_lower = mode.lower()
-        if not target_id or mode_lower not in ("kick", "payout", "all"):
-            await ctx.reply(f"Usage: `{bot.cfg.command_prefix}unlink <@user|discordId> [kick|payout|all]`")
-            return
-        set_fields = {}
-        unset_fields = {}
-        sync_fields = {}
-        if mode_lower in ("kick", "all"):
-            set_fields["kickUsername"] = None
-            unset_fields["kickUsernameLower"] = ""
-            sync_fields["kick_username"] = None
-        if mode_lower in ("payout", "all"):
-            set_fields["payoutId"] = None
-            unset_fields["payoutIdLower"] = ""
-            sync_fields["payout_id"] = None
-
-        await bot.db.users.update_one(
-            {"discordUserId": target_id},
-            {"$set": set_fields, "$unset": unset_fields},
-        )
-        bot.telemetry_cache.sync_identity(target_id, **sync_fields)
-        await ctx.reply(f"Unlinked `{mode_lower}` bindings for <@{target_id}>.")
-
-    @bot.command(name="help")
-    async def cmd_help(ctx: commands.Context):
-        p = bot.cfg.command_prefix
-        await ctx.reply(
-            "\n".join(
-                [
-                    "**User Commands:**",
-                    f"- `{p}linkkick <username>` — Link your Kick username (1-to-1 lock)",
-                    f"- `{p}setpayout <payout_id>` — Set your UPI / payout handle (1-to-1 lock)",
-                    f"- `{p}mystats` (or `{p}watchtime`) — View linked Kick account, live Kick messages, active window & eligibility",
-                    f"**Proof Submission:** Post your Kick `!watchtime` screenshot (with Kick username, `!watchtime`, and active code) in <#{bot.cfg.proof_channel_id}> once you have {bot.cfg.min_messages}+ Kick messages over {bot.cfg.min_spread_minutes}+ minutes.",
-                    f"**Admin/Mod Commands:** `{p}sessioncode <code>`, `{p}resetstream <code>`, `{p}payouts`, `{p}markpaid <@user>`, `{p}unflag <@user>`, `{p}unlink <@user> [kick|payout|all]`",
-                ]
-            )
-        )
-
 
 async def run_bot() -> None:
     cfg = load_config(validate=True)
-    bot = KickPayoutBot(cfg)
+    bot = BrokerAllianceBot(cfg)
     register_commands(bot)
 
     loop = asyncio.get_running_loop()
@@ -533,7 +663,6 @@ async def run_bot() -> None:
             try:
                 loop.add_signal_handler(sig, lambda: asyncio.create_task(bot.close()))
             except NotImplementedError:
-                # Windows event loops do not support add_signal_handler for SIGTERM
                 pass
 
     try:
